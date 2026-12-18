@@ -1,0 +1,122 @@
+name: lastmile
+
+x-hardening: &hardening
+  security_opt:
+    - no-new-privileges:true
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "5"
+
+services:
+  postgres:
+    <<: *hardening
+    image: postgres:16-bookworm
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD_FILE: /run/secrets/pg_superuser_password
+    secrets:
+      - pg_superuser_password
+      - pg_owner_password
+      - pg_app_password
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./postgres/initdb:/docker-entrypoint-initdb.d:ro
+    shm_size: 256m
+    networks:
+      - db
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d lastmile"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  migrate:
+    <<: *hardening
+    image: lastmile:${LASTMILE_VERSION:-dev}
+    build:
+      context: ..
+      args:
+        VERSION: ${LASTMILE_VERSION:-dev}
+    command: ["migrate"]
+    restart: "no"
+    read_only: true
+    cap_drop: [ALL]
+    environment:
+      LASTMILE_MIGRATION_DATABASE_URL_FILE: /run/secrets/migration_database_url
+      LASTMILE_DATA_KEY_FILE: /run/secrets/data_key
+    secrets:
+      - migration_database_url
+      - data_key
+    networks:
+      - db
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  lastmile:
+    <<: *hardening
+    image: lastmile:${LASTMILE_VERSION:-dev}
+    command: ["serve"]
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    pids_limit: 256
+    mem_limit: 512m
+    stop_grace_period: 30s
+    environment:
+      LASTMILE_ENV: production
+      LASTMILE_LISTEN_ADDR: ":8080"
+      LASTMILE_INTERNAL_ADDR: "0.0.0.0:9090"
+      LASTMILE_TRUSTED_PROXIES: ${LASTMILE_TRUSTED_PROXIES:-}
+      LASTMILE_LOG_LEVEL: ${LASTMILE_LOG_LEVEL:-info}
+      LASTMILE_DATABASE_URL_FILE: /run/secrets/database_url
+      LASTMILE_DATA_KEY_FILE: /run/secrets/data_key
+      LASTMILE_SMTP_HOST: ${LASTMILE_SMTP_HOST:-}
+      LASTMILE_SMTP_PORT: ${LASTMILE_SMTP_PORT:-587}
+      LASTMILE_SMTP_USERNAME: ${LASTMILE_SMTP_USERNAME:-}
+      LASTMILE_SMTP_PASSWORD_FILE: /run/secrets/smtp_password
+      LASTMILE_SMTP_FROM: ${LASTMILE_SMTP_FROM:-}
+      LASTMILE_OWNER_EMAIL: ${LASTMILE_OWNER_EMAIL:-}
+      LASTMILE_RAW_RETENTION_DAYS: ${LASTMILE_RAW_RETENTION_DAYS:-90}
+    secrets:
+      - database_url
+      - data_key
+      - smtp_password
+    ports:
+      - "127.0.0.1:${LASTMILE_HOST_PORT:-8080}:8080"
+    networks:
+      - db
+      - edge
+      - metrics
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+networks:
+  db:
+    internal: true
+  metrics:
+    internal: true
+  edge: {}
+
+volumes:
+  pgdata: {}
+
+secrets:
+  pg_superuser_password:
+    file: ./secrets/pg_superuser_password
+  pg_owner_password:
+    file: ./secrets/pg_owner_password
+  pg_app_password:
+    file: ./secrets/pg_app_password
+  migration_database_url:
+    file: ./secrets/migration_database_url
+  database_url:
+    file: ./secrets/database_url
+  data_key:
+    file: ./secrets/data_key
+  smtp_password:
+    file: ./secrets/smtp_password
