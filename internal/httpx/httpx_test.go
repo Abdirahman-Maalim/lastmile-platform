@@ -94,3 +94,43 @@ func TestRecover(t *testing.T) {
 		t.Fatalf("panic not hidden: %d %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestLimiterIsBounded(t *testing.T) {
+	l := NewLimiter(60)
+	l.maxKeys = 3
+	now := time.Unix(0, 0)
+	l.now = func() time.Time { return now }
+	for _, k := range []string{"a", "b", "c"} {
+		l.Allow(k)
+	}
+	if l.Allow("d") {
+		t.Fatal("new key admitted beyond the cap")
+	}
+	// After the buckets refill and a sweep runs, room returns.
+	now = now.Add(2 * time.Minute)
+	if !l.Allow("d") {
+		t.Fatal("cap not released after sweep")
+	}
+}
+
+func TestIPKey(t *testing.T) {
+	a := IPKey(netip.MustParseAddr("2001:db8:1:2:aaaa::1"))
+	b := IPKey(netip.MustParseAddr("2001:db8:1:2:bbbb::9"))
+	if a != b || a != "2001:db8:1:2::/64" {
+		t.Fatalf("IPv6 not grouped by /64: %s %s", a, b)
+	}
+	if IPKey(netip.MustParseAddr("::ffff:1.2.3.4")) != "1.2.3.4" {
+		t.Fatal("IPv4-mapped not unmapped")
+	}
+}
+
+func TestXFFJoinsHeaderLines(t *testing.T) {
+	res := IPResolver{Trusted: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}}
+	r := httptest.NewRequest("GET", "/", nil)
+	r.RemoteAddr = "10.0.0.2:1"
+	r.Header.Add("X-Forwarded-For", "6.6.6.6") // spoofed by the caller
+	r.Header.Add("X-Forwarded-For", "5.5.5.5") // added by our proxy
+	if got := res.ClientIP(r).String(); got != "5.5.5.5" {
+		t.Fatalf("got %s, want 5.5.5.5", got)
+	}
+}

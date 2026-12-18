@@ -10,8 +10,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/textproto"
+	"net/url"
 	"strings"
 
 	"github.com/Abdirahman-Maalim/lastmile-platform/internal/netguard"
@@ -19,6 +21,7 @@ import (
 
 // HTTPConfig is a plan's trigger_config for trigger_kind "http".
 type HTTPConfig struct {
+	// URL may contain {{phone}} and {{run_id}} (URL-escaped when filled in).
 	URL    string `json:"url"`
 	Method string `json:"method,omitempty"` // POST (default) or GET
 	// BodyTemplate may contain {{phone}} and {{run_id}}.
@@ -43,7 +46,11 @@ var forbiddenHeaders = map[string]bool{
 
 // Validate checks a config before it is stored.
 func (c *HTTPConfig) Validate(opts netguard.Options) error {
-	if _, err := netguard.ValidateURL(c.URL, opts); err != nil {
+	if len(c.URL) > 2048 {
+		return errors.New("url too long")
+	}
+	// Validate the URL as it will be after filling in placeholders.
+	if _, err := netguard.ValidateURL(renderURL(c.URL, "+254700000000", "00000000-0000-0000-0000-000000000000"), opts); err != nil {
 		return err
 	}
 	switch c.Method {
@@ -62,7 +69,10 @@ func (c *HTTPConfig) Validate(opts netguard.Options) error {
 	if c.ContentType == "" {
 		c.ContentType = "application/json"
 	}
-	if len(c.ContentType) > 100 || strings.ContainsAny(c.ContentType, "\r\n") {
+	if len(c.ContentType) > 100 {
+		return errors.New("content_type is not valid")
+	}
+	if _, _, err := mime.ParseMediaType(c.ContentType); err != nil {
 		return errors.New("content_type is not valid")
 	}
 	if c.AuthHeader != "" {
@@ -101,17 +111,27 @@ type Result struct {
 // OK reports whether the client's endpoint accepted the request.
 func (r Result) OK() bool { return r.Status >= 200 && r.Status < 300 }
 
-// render fills the template. In JSON bodies the values are JSON-escaped, so
-// a value can never break out of its string.
+// render fills a body template, escaping values for the body's format so a
+// value can never break out of its place: JSON-escaped in JSON bodies,
+// URL-escaped in form bodies (so "+254..." does not turn into a space).
 func render(tmpl, contentType, phone, runID string) string {
 	esc := func(s string) string { return s }
-	if strings.HasPrefix(contentType, "application/json") {
+	mediaType, _, _ := mime.ParseMediaType(contentType)
+	switch {
+	case mediaType == "application/json" || strings.HasSuffix(mediaType, "+json"):
 		esc = func(s string) string {
 			b, _ := json.Marshal(s)
 			return string(b[1 : len(b)-1])
 		}
+	case mediaType == "application/x-www-form-urlencoded":
+		esc = url.QueryEscape
 	}
 	return strings.NewReplacer("{{phone}}", esc(phone), "{{run_id}}", esc(runID)).Replace(tmpl)
+}
+
+// renderURL fills placeholders in the URL, URL-escaped.
+func renderURL(raw, phone, runID string) string {
+	return strings.NewReplacer("{{phone}}", url.QueryEscape(phone), "{{run_id}}", url.QueryEscape(runID)).Replace(raw)
 }
 
 // HTTP fires the trigger. The client must come from netguard.NewClient.
@@ -120,7 +140,7 @@ func HTTP(ctx context.Context, client *http.Client, opts netguard.Options, cfg H
 	if cfg.BodyTemplate != "" {
 		body = strings.NewReader(render(cfg.BodyTemplate, cfg.ContentType, phone, runID))
 	}
-	req, err := http.NewRequestWithContext(ctx, cfg.Method, cfg.URL, body)
+	req, err := http.NewRequestWithContext(ctx, cfg.Method, renderURL(cfg.URL, phone, runID), body)
 	if err != nil {
 		return Result{}, err
 	}
@@ -140,12 +160,14 @@ func HTTP(ctx context.Context, client *http.Client, opts netguard.Options, cfg H
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	if cfg.MessageIDField != "" && res.OK() {
 		var m map[string]any
-		if json.NewDecoder(bytes.NewReader(raw)).Decode(&m) == nil {
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber() // keep large numeric IDs exact
+		if dec.Decode(&m) == nil {
 			switch v := m[cfg.MessageIDField].(type) {
 			case string:
 				res.GatewayMessageID = truncate(v, 200)
-			case float64:
-				res.GatewayMessageID = truncate(fmt.Sprintf("%.0f", v), 200)
+			case json.Number:
+				res.GatewayMessageID = truncate(v.String(), 200)
 			}
 		}
 	}

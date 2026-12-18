@@ -88,3 +88,32 @@ func TestHTTPTriggerBlockedInProduction(t *testing.T) {
 		t.Fatal("local target reached with production settings")
 	}
 }
+
+func TestRenderFormAndURL(t *testing.T) {
+	got := render("msisdn={{phone}}&ref={{run_id}}", "application/x-www-form-urlencoded", "+254700000001", "r 1")
+	if got != "msisdn=%2B254700000001&ref=r+1" {
+		t.Fatalf("form body: %s", got)
+	}
+	if got := renderURL("https://x.example/otp?to={{phone}}", "+254700000001", "r"); got != "https://x.example/otp?to=%2B254700000001" {
+		t.Fatalf("url: %s", got)
+	}
+	// A phone value cannot change the host.
+	c := HTTPConfig{URL: "https://{{phone}}/otp"}
+	if err := c.Validate(netguard.Options{}); err == nil {
+		t.Fatal("placeholder in host accepted")
+	}
+}
+
+func TestLargeNumericMessageID(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"id": 12345678901234567890}`))
+	}))
+	defer srv.Close()
+	opts := netguard.Options{AllowPrivate: true}
+	cfg := HTTPConfig{URL: srv.URL, MessageIDField: "id"}
+	_ = cfg.Validate(opts)
+	res, err := HTTP(context.Background(), netguard.NewClient(opts), opts, cfg, "", "+254700000001", "r")
+	if err != nil || res.GatewayMessageID != "12345678901234567890" {
+		t.Fatalf("got %q %v", res.GatewayMessageID, err)
+	}
+}

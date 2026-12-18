@@ -85,8 +85,9 @@ func (res IPResolver) ClientIP(r *http.Request) netip.Addr {
 			return ip.Unmap()
 		}
 	}
-	// Walk X-Forwarded-For from the right, skipping our own proxies.
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+	// Walk X-Forwarded-For from the right, skipping our own proxies. All
+	// header lines are joined, in case a proxy added a line of its own.
+	if xff := strings.Join(r.Header.Values("X-Forwarded-For"), ","); xff != "" {
 		hops := strings.Split(xff, ",")
 		for i := len(hops) - 1; i >= 0; i-- {
 			ip, err := netip.ParseAddr(strings.TrimSpace(hops[i]))
@@ -127,18 +128,28 @@ func peerAddr(r *http.Request) netip.Addr {
 
 // Limiter is an in-memory token bucket per key. It suits a single server;
 // several servers would each allow the full rate.
+//
+// Memory is bounded: idle buckets are swept at most once a minute, and when
+// MaxKeys buckets are live, new keys are refused until the next sweep. Keys
+// that come from client IPs should go through IPKey, so one IPv6 network
+// cannot fill the table by rotating addresses.
 type Limiter struct {
-	mu      sync.Mutex
-	rate    float64 // tokens per second
-	burst   float64
-	buckets map[string]*bucket
-	now     func() time.Time
+	mu        sync.Mutex
+	rate      float64 // tokens per second
+	burst     float64
+	buckets   map[string]*bucket
+	lastSweep time.Time
+	maxKeys   int
+	now       func() time.Time
 }
 
 type bucket struct {
 	tokens float64
 	last   time.Time
 }
+
+// DefaultMaxKeys bounds the bucket table.
+const DefaultMaxKeys = 50000
 
 // NewLimiter allows perMinute requests per key, with bursts up to perMinute/4
 // (at least 5).
@@ -151,6 +162,7 @@ func NewLimiter(perMinute int) *Limiter {
 		rate:    float64(perMinute) / 60,
 		burst:   burst,
 		buckets: map[string]*bucket{},
+		maxKeys: DefaultMaxKeys,
 		now:     time.Now,
 	}
 }
@@ -160,10 +172,13 @@ func (l *Limiter) Allow(key string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.now()
+	if now.Sub(l.lastSweep) > time.Minute {
+		l.sweepLocked(now)
+	}
 	b, ok := l.buckets[key]
 	if !ok {
-		if len(l.buckets) > 100000 {
-			l.sweepLocked(now)
+		if len(l.buckets) >= l.maxKeys {
+			return false
 		}
 		b = &bucket{tokens: l.burst, last: now}
 		l.buckets[key] = b
@@ -180,14 +195,27 @@ func (l *Limiter) Allow(key string) bool {
 	return true
 }
 
-// sweepLocked drops buckets that have refilled, so the map cannot grow
-// without bound under a flood of distinct keys.
+// sweepLocked drops buckets that have fully refilled; they hold no state.
 func (l *Limiter) sweepLocked(now time.Time) {
+	l.lastSweep = now
 	for k, b := range l.buckets {
 		if b.tokens+now.Sub(b.last).Seconds()*l.rate >= l.burst {
 			delete(l.buckets, k)
 		}
 	}
+}
+
+// IPKey turns a client IP into a rate-limit key: the address itself for
+// IPv4, and its /64 network for IPv6 (one customer usually has a whole /64).
+func IPKey(ip netip.Addr) string {
+	ip = ip.Unmap()
+	if ip.Is6() {
+		p, err := ip.Prefix(64)
+		if err == nil {
+			return p.String()
+		}
+	}
+	return ip.String()
 }
 
 // Middleware -----------------------------------------------------------
