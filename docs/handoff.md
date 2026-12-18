@@ -84,6 +84,7 @@ More metrics and suggested alert rules are added as features land; see the end o
 | `GET /healthz` | Anyone (tunnel health checks) | none |
 | `POST /v1/probe/heartbeat` | Probe phones | probe token |
 | `POST /v1/probe/events` | Probe phones | probe token |
+| `GET /v1/probe/tasks` | Probe phones (self-tests to send) | probe token |
 
 Phones reach the server from mobile networks, so the probe routes must be reachable from the internet. Cloudflare in front can add WAF rules, but must not cache `/v1/*`.
 
@@ -95,8 +96,34 @@ Phones reach the server from mobile networks, so the probe routes must be reacha
 | `lastmile_probe_heartbeats_total` | Heartbeats received | No increase for 5 minutes: no phone is reporting |
 | `lastmile_probe_events_total{result}` | SMS events: `stored`, `duplicate`, `unattributed`, `repeat`, `rejected`, `error`, `over_budget` | `rejected` or `unattributed` increasing: a phone is misconfigured. `over_budget` above zero: a probe is sending far more than normal (stolen token?) |
 
-Per-probe health (last heartbeat, battery, signal) is in the database and is shown by `lastmile admin probe list`; probe-down alerts come with the next feature branch.
+| `lastmile_test_runs_total{status,network,kind}` | Finished test runs | `kind="self"` with `status="missing"` rising: a network or our phones have a problem |
+| `lastmile_classifications_total{class,kind}` | Fault decisions: `ok`, `client`, `network`, `probe`, `unknown` | `probe` rising: check the phones. `unknown` high: too few self-tests for evidence |
+| `lastmile_delivery_delay_seconds{network,kind}` | Delivery delay histogram | p95 above 30 s for 15 minutes |
+| `lastmile_schedule_no_sim_total{network}` | Tests skipped: no healthy SIM on that network | Any increase |
+| `lastmile_incidents_total{scope,event}` | Incidents opened and closed | Any `event="opened"`: someone should look |
+| `lastmile_probes_healthy` | Phones with a heartbeat in the last 2 minutes | Below the number of phones you run |
+| `lastmile_probe_last_heartbeat_seconds{probe}` | Seconds since each phone's last heartbeat | Above 300 |
+| `lastmile_probe_battery_percent{probe}`, `lastmile_probe_signal_dbm{probe}` | Latest battery and signal per phone | Battery below 30 (charger unplugged?) |
+
+## Background workers
+
+All run inside `lastmile serve`. Each step uses short transactions with `SKIP LOCKED`, so a second server would share the work instead of repeating it.
+
+| Worker | Every | Does |
+|---|---|---|
+| `schedule` | `LASTMILE_SCHEDULER_EVERY` | Turns due plans into queued runs on healthy SIMs. If no healthy SIM is available, that slot is skipped (counted in `lastmile_schedule_no_sim_total`). |
+| `trigger` | `LASTMILE_SCHEDULER_EVERY` | Calls client endpoints (through the SSRF guard), retries runs left by a crash, fails self-tests no phone picked up within 2 minutes. |
+| `match` | `LASTMILE_MATCHER_EVERY` | Pairs runs with received SMS, deletes matched bodies, marks runs missing when their window closes. |
+| `classify` | `LASTMILE_MATCHER_EVERY` | Decides client, network, probe or unknown; opens incidents after 3 client failures in a row and closes them after 2 successes. |
+| `probe_health` | 30 s | Opens a probe incident when a phone has been quiet for 2 minutes, closes it when it returns, updates phone metrics. |
+
+## Self-tests cost airtime
+
+Turn self-tests on with `lastmile admin selftest enable --networks safaricom,airtel,telkom --interval 600`. Each network gets one SMS per interval, so 3 networks every 10 minutes is about 430 SMS a day. Put the sending SIMs on a daily or monthly SMS bundle. Without self-tests, failures are classified `unknown` and no client is ever alerted.
 
 ## Known limits
+
+- Phones report receive times to the second, so delays are measured to about one second.
+- Identical text from the same sender on the same SIM within 10 minutes counts as one delivery made twice. Client test messages must differ each time (a fresh OTP, or the `{{run_id}}` placeholder in the text).
 
 - Clock correction uses the phone's clock offset at upload time. A message buffered while offline across a change of the phone's clock gets the new offset. Phones use network time, so this is rare.

@@ -308,11 +308,11 @@ func init() {
 	})
 
 	// Self-tests -------------------------------------------------------------
-	register("selftest enable", "[--networks safaricom,airtel,telkom] [--interval 300]   (our phones text each other to tell network faults from client faults)",
+	register("selftest enable", "[--networks safaricom,airtel,telkom] [--interval 600]   (our phones text each other to tell network faults from client faults)",
 		func(ctx context.Context, e Env, args []string) error {
 			fs := newFlags("selftest enable")
 			networks := fs.String("networks", "safaricom,airtel,telkom", "")
-			interval := fs.Int("interval", 300, "")
+			interval := fs.Int("interval", 600, "")
 			if err := parse(fs, args); err != nil {
 				return err
 			}
@@ -324,7 +324,7 @@ func init() {
 		if err := parse(fs, args); err != nil {
 			return err
 		}
-		return setSelfTests(ctx, e, *networks, 300, false)
+		return setSelfTests(ctx, e, *networks, 600, false)
 	})
 
 	// SIMs -------------------------------------------------------------------
