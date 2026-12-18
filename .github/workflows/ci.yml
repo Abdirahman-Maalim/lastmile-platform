@@ -60,7 +60,7 @@ jobs:
       - name: Check go.mod and go.sum are tidy
         run: |
           go mod tidy
-          git diff --exit-code go.mod go.sum
+          git diff --exit-code -- go.mod go.sum
       - name: Test
         run: go test -race -count=1 -shuffle=on ./...
 
