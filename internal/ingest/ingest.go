@@ -73,7 +73,7 @@ type probeHandler func(w http.ResponseWriter, r *http.Request, probeID string)
 // auth checks the probe token and applies rate limits.
 func (h *Handler) auth(next probeHandler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ip := h.IPs.ClientIP(r).String()
+		ip := httpx.IPKey(h.IPs.ClientIP(r))
 		token, ok := httpx.BearerToken(r)
 		if !ok {
 			h.authFailed(w, ip)
