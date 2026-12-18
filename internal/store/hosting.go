@@ -98,14 +98,32 @@ func (s *SystemTx) ListAllocations(ctx context.Context) ([]Allocation, error) {
 	return out, rows.Err()
 }
 
-// OpenAllocationForSIM returns the open allocation of a SIM, if any.
-func (s *SystemTx) OpenAllocationForSIM(ctx context.Context, simID string) (Allocation, bool, error) {
-	a, err := scanAllocation(s.q.QueryRowContext(ctx,
-		`SELECT `+allocationCols+` FROM hosting_allocations WHERE sim_id = $1 AND ends_at IS NULL`, simID))
+// AllocationAt returns the allocation of a SIM that covered time at, if
+// any. Choosing by time (not "open now") matters when a phone uploads late:
+// an SMS that arrived while the SIM was lent to one platform must never go
+// to the next one.
+func (s *SystemTx) AllocationAt(ctx context.Context, simID string, at time.Time) (Allocation, bool, error) {
+	a, err := scanAllocation(s.q.QueryRowContext(ctx, `
+		SELECT `+allocationCols+` FROM hosting_allocations
+		WHERE sim_id = $1 AND starts_at <= $2 AND (ends_at IS NULL OR ends_at > $2)
+		ORDER BY starts_at DESC LIMIT 1`, simID, at))
 	if errors.Is(err, ErrNotFound) {
 		return Allocation{}, false, nil
 	}
 	return a, err == nil, err
+}
+
+// IsHostingSIM reports whether a SIM is set aside for number hosting.
+func (s *SystemTx) IsHostingSIM(ctx context.Context, simID string) (bool, error) {
+	var ok bool
+	err := s.q.QueryRowContext(ctx, `SELECT role = 'hosting' FROM sims WHERE id = $1`, simID).Scan(&ok)
+	return ok, mapErr(err)
+}
+
+// ClearMessageBody deletes a message's text.
+func (s *SystemTx) ClearMessageBody(ctx context.Context, messageID string) error {
+	_, err := s.q.ExecContext(ctx, `UPDATE messages SET body = NULL WHERE id = $1`, messageID)
+	return err
 }
 
 // MarkForwarded records that a message was queued for its platform, and

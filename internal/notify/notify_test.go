@@ -248,3 +248,111 @@ func TestHostedSMSForwarded(t *testing.T) {
 		t.Fatalf("hosted usage %d, want 1", n)
 	}
 }
+
+// A plan name at the 200-character limit must not stop alerts (it once made
+// the email subject too long, which blocked every announcement).
+func TestLongPlanNameDoesNotBlockAlerts(t *testing.T) {
+	e := setup(t)
+	var planID string
+	long := ""
+	for len([]rune(long)) < 200 {
+		long += "ü"
+	}
+	e.must(t, e.db.ForClient(e.ctx, e.client, func(tx *store.ClientTx) error {
+		if err := tx.AcceptTerms(e.ctx, "v", "x"); err != nil {
+			return err
+		}
+		p, err := tx.CreatePlan(e.ctx, "v", store.PlanInput{Name: long, TriggerKind: "manual", Networks: []string{"safaricom"},
+			IntervalSeconds: 300, LateAfterSeconds: 30, TimeoutSeconds: 300, Enabled: true})
+		planID = p.ID
+		return err
+	}))
+	e.must(t, e.db.System(e.ctx, func(tx *store.SystemTx) error {
+		_, err := tx.OpenClientIncident(e.ctx, e.client, planID, "safaricom", "x", map[string]any{}, e.now)
+		return err
+	}))
+	e.must(t, e.n.Announce(e.ctx))
+	e.must(t, e.n.DeliverEmails(e.ctx))
+	if len(e.mail.sent) != 1 {
+		t.Fatalf("email not sent for a long plan name: %v", e.mail.sent)
+	}
+}
+
+// An SMS that arrived while a number was lent to platform A, but uploaded
+// after the number moved to platform B, goes to A, never B.
+func TestHostedSMSGoesToThePlatformAtArrival(t *testing.T) {
+	e := setup(t)
+	rA, rB := newReceiver(t), newReceiver(t)
+	var platformB, simID, token string
+	start := time.Now().Add(-time.Hour)
+	e.must(t, e.db.System(e.ctx, func(tx *store.SystemTx) error {
+		b, err := tx.CreateClient(e.ctx, "Platform B", "pilot", "")
+		if err != nil {
+			return err
+		}
+		platformB = b.ID
+		tok, p, err := tx.CreateProbe(e.ctx, "p1", "Nairobi")
+		if err != nil {
+			return err
+		}
+		token = tok
+		sim, err := tx.AddSIM(e.ctx, e.keys, store.NewSIM{ProbeID: p.ID, Slot: 0, Network: "airtel",
+			MSISDN: "+254733444666", Role: "hosting", Owner: "company"})
+		if err != nil {
+			return err
+		}
+		simID = sim.ID
+		secretA, a, err := tx.CreateAllocation(e.ctx, e.keys, e.client, simID, rA.srv.URL, start)
+		if err != nil {
+			return err
+		}
+		rA.secret = []byte(secretA)
+		if err := tx.EndAllocation(e.ctx, a.ID, start.Add(30*time.Minute)); err != nil {
+			return err
+		}
+		secretB, _, err := tx.CreateAllocation(e.ctx, e.keys, platformB, simID, rB.srv.URL, start.Add(31*time.Minute))
+		rB.secret = []byte(secretB)
+		return err
+	}))
+	h := ingest.New(e.db, e.keys, slog.New(slog.NewTextHandler(io.Discard, nil)), metrics.New(), httpx.IPResolver{}, 1000, 1000)
+	h.OnSMS = append(h.OnSMS, e.n.ForwardHosted)
+	mux := http.NewServeMux()
+	h.Routes(mux)
+	post := func(body any) {
+		b, _ := json.Marshal(body)
+		req := httptest.NewRequest("POST", "/v1/probe/events", bytes.NewReader(b))
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != 200 {
+			t.Fatalf("%d %s", rec.Code, rec.Body.String())
+		}
+	}
+	// Received during A's allocation, uploaded now (during B's).
+	post(map[string]any{"events": []any{
+		map[string]any{"event_id": "evt-late-a-01", "type": "sms_received", "slot": 0, "sender": "BANK",
+			"body": "A's OTP 4242", "received_at": start.Add(10 * time.Minute)},
+		// The same text again a minute later: forwarded too, marked duplicate.
+		map[string]any{"event_id": "evt-late-a-02", "type": "sms_received", "slot": 0, "sender": "BANK",
+			"body": "A's OTP 4242", "received_at": start.Add(11 * time.Minute)},
+		// Arrived between the two allocations: nobody gets it.
+		map[string]any{"event_id": "evt-gap-0001", "type": "sms_received", "slot": 0, "sender": "X",
+			"body": "between allocations", "received_at": start.Add(30*time.Minute + 20*time.Second)},
+	}})
+	e.must(t, e.n.DeliverWebhooks(e.ctx))
+	if len(rB.got) != 0 {
+		t.Fatalf("platform B received another platform's SMS: %v", rB.got)
+	}
+	dups := 0
+	for _, m := range rA.got {
+		if m["duplicate"] == true {
+			dups++
+		}
+	}
+	if len(rA.got) != 2 || dups != 1 {
+		t.Fatalf("platform A: %v", rA.got)
+	}
+	if n := e.raw.Count(`SELECT count(*) FROM messages WHERE body IS NOT NULL`); n != 0 {
+		t.Fatalf("%d message texts kept on a hosting SIM", n)
+	}
+}

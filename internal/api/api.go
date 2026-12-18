@@ -83,6 +83,9 @@ type clientHandler func(w http.ResponseWriter, r *http.Request, c caller)
 
 func (h *Handler) auth(next clientHandler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rec := &statusWriter{ResponseWriter: w, status: http.StatusOK}
+		defer func() { h.requests.Inc(r.Pattern, strconv.Itoa(rec.status/100)+"xx") }()
+		w = rec
 		ip := httpx.IPKey(h.IPs.ClientIP(r))
 		if h.AuthFail.Exhausted(ip) {
 			w.Header().Set("Retry-After", "60")
@@ -113,9 +116,7 @@ func (h *Handler) auth(next clientHandler) http.Handler {
 			httpx.WriteError(w, http.StatusTooManyRequests, "rate limit exceeded")
 			return
 		}
-		rec := &statusWriter{ResponseWriter: w, status: http.StatusOK}
-		next(rec, r, c)
-		h.requests.Inc(r.Pattern, strconv.Itoa(rec.status/100)+"xx")
+		next(w, r, c)
 	})
 }
 
@@ -355,9 +356,10 @@ func (h *Handler) toInput(req planRequest) (store.PlanInput, error) {
 		b, _ := json.Marshal(cfg)
 		in.TriggerConfig = b
 	case "manual":
-		if req.Trigger != nil {
-			return in, badRequest("trigger must be empty for trigger_kind manual")
+		if req.Trigger != nil || (req.TriggerSecret != nil && *req.TriggerSecret != "") {
+			return in, badRequest("trigger and trigger_secret must be empty for trigger_kind manual")
 		}
+		in.ClearSecret = true // a manual plan never calls anyone
 	default:
 		return in, badRequest("trigger_kind must be http or manual")
 	}
