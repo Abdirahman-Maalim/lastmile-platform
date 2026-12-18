@@ -127,7 +127,7 @@ All run inside `lastmile serve`. Each step uses short transactions with `SKIP LO
 | `announce` | `LASTMILE_NOTIFY_EVERY` | Queues a webhook and an email for each incident that opened or closed. Client incidents go to the client; network and probe incidents to `LASTMILE_OWNER_EMAIL`. |
 | `webhooks` | `LASTMILE_NOTIFY_EVERY` | Sends signed webhooks (alerts and hosted SMS), retrying for about 3 hours; payloads are deleted once delivered or given up. |
 | `emails` | `LASTMILE_NOTIFY_EVERY` | Sends queued email through SMTP with STARTTLS (required), with the same retries. |
-| `retention` | `LASTMILE_RETENTION_EVERY` | Re-summarises the last 6 days per plan and network, deletes the text of messages that never matched a test after 2 hours, raw runs and messages after `LASTMILE_RAW_RETENTION_DAYS` (whole days), and finished outbox rows after 30 days. Summaries, usage, incidents and the audit log are kept. |
+| `retention` | `LASTMILE_RETENTION_EVERY` | Re-summarises the last 6 days per plan and network (plus any days missed while it was not running), clears the text of messages that never matched a test once it is 2 hours old, deletes raw runs and messages after `LASTMILE_RAW_RETENTION_DAYS` (whole days, in batches of 5,000), and finished outbox rows after 30 days. Summaries, usage, incidents and the audit log are kept. Reports read the summaries, so they are at most one interval behind. |
 
 ## Self-tests cost airtime
 

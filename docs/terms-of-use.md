@@ -25,15 +25,17 @@ We may decline to provide the service, or suspend or end it, at any time, with o
 ## 4. Data
 
 - **What we hold:** your account details and contacts; your test plans (endpoint addresses, sender IDs, patterns); the results of each test (times, delays, classifications); incidents; usage counts; and an audit log of changes.
-- **Codes and message text:** the text of a test message is kept only until it is matched to its test, then deleted; only a keyed fingerprint remains. Text that never matches a test is deleted within 2 hours. For lent numbers, message text is forwarded to you and deleted once delivered.
+- **Codes and message text:** the text of a test message is kept only until it is matched to its test, then deleted; only a keyed fingerprint remains. Text that never matches a test is deleted within about 3 hours. For lent numbers, message text is removed from our records as soon as it is queued for you, and from the delivery queue once delivered (or after about 3 hours of failed attempts).
 - **Secrets** (endpoint secrets, webhook secrets) and our phone numbers are stored encrypted. API keys are stored only as hashes.
-- **Retention:** individual test results are kept for 90 days; daily summaries, incidents and usage counts are kept for the life of your account and for our accounting records.
+- **Retention:** individual test results are kept for 90 days. Daily summaries and incidents are kept while the plan they belong to exists; usage counts while your account exists. Invoices are kept separately for as long as the law requires.
 - **Isolation:** your data is visible only to you and to us. It is separated from other clients' data both in the software and in the database.
 - We process your test data on your behalf to provide the service, and we do not sell it or use it for anything else. Anonymous, aggregated measurements of network performance (never naming you or your messages) may be published, for example on a public delivery status page.
 
 ## 5. Measurements and liability
 
 Results are measured from our phones in the places they are located. Mobile networks vary by place and time, so results show what our phones experienced, not a guarantee of what every customer experiences. We work to keep the service running and accurate, but do not promise it will be uninterrupted or error-free. To the extent the law allows, our total liability for any claim is limited to the fees you paid in the month before the claim arose.
+
+> For the lawyer: confirm how this cap interacts with obligations under the Data Protection Act, 2019 and with liability that cannot be limited by contract.
 
 ## 6. Fees
 
