@@ -195,11 +195,17 @@ func (g *Gauge) Set(v float64, labelValues ...string) {
 	*p = v
 }
 
-// Reset removes all label combinations, for gauges rebuilt from scratch.
-func (g *Gauge) Reset() {
+// Replace swaps in a complete new set of values at once, so a scrape never
+// sees the gauge half rebuilt. fill is called with a setter.
+func (g *Gauge) Replace(fill func(set func(v float64, labelValues ...string))) {
+	next := map[string]*float64{}
+	fill(func(v float64, labelValues ...string) {
+		val := v
+		next[g.key(labelValues)] = &val
+	})
 	g.mu.Lock()
-	defer g.mu.Unlock()
-	g.values = map[string]*float64{}
+	g.values = next
+	g.mu.Unlock()
 }
 
 func (g *Gauge) write(b *strings.Builder) {

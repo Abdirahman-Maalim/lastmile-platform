@@ -29,6 +29,7 @@ readonly LOCK_DIR="$STATE_DIR/lock"
 readonly KEY_FILE="$CONFIG_DIR/buffer.key"
 readonly HEADER_FILE="$STATE_DIR/auth.header"
 readonly LAST_ID_FILE="$STATE_DIR/last_sms_id"
+readonly SENT_LOG="$STATE_DIR/selftests_sent"
 readonly MAX_BATCH=100
 
 log() {
@@ -62,6 +63,11 @@ load_config() {
 	LASTMILE_SLOT_FIELD="${LASTMILE_SLOT_FIELD:-}"
 	LASTMILE_SLOT_MAP="${LASTMILE_SLOT_MAP:-}"
 	LASTMILE_ALLOW_HTTP="${LASTMILE_ALLOW_HTTP:-0}"
+	LASTMILE_MAX_SELFTESTS_PER_HOUR="${LASTMILE_MAX_SELFTESTS_PER_HOUR:-20}"
+	LASTMILE_SELFTEST_ALLOWLIST="${LASTMILE_SELFTEST_ALLOWLIST:-}"
+	case "$LASTMILE_MAX_SELFTESTS_PER_HOUR" in
+	'' | *[!0-9]*) die "LASTMILE_MAX_SELFTESTS_PER_HOUR must be a number" ;;
+	esac
 
 	case "$LASTMILE_SERVER" in
 	https://*) ;;
@@ -292,6 +298,30 @@ flush_buffer() {
 
 # Self-tests --------------------------------------------------------------
 
+# selftest_allowed TO: the phone's own limits on sending, so even a
+# compromised server cannot make it spend airtime freely or text strangers.
+# At most LASTMILE_MAX_SELFTESTS_PER_HOUR sends per hour, and, if
+# LASTMILE_SELFTEST_ALLOWLIST is set, only to those numbers (our own SIMs).
+selftest_allowed() {
+	local to="$1" now cutoff recent n
+	if [ -n "$LASTMILE_SELFTEST_ALLOWLIST" ]; then
+		case ",$LASTMILE_SELFTEST_ALLOWLIST," in
+		*",$to,"*) ;;
+		*) return 1 ;;
+		esac
+	fi
+	now=$(date +%s)
+	cutoff=$((now - 3600))
+	recent=""
+	if [ -f "$SENT_LOG" ]; then
+		recent=$(awk -v c="$cutoff" '$1 >= c' "$SENT_LOG")
+	fi
+	n=0
+	[ -n "$recent" ] && n=$(wc -l <<<"$recent")
+	[ "$n" -lt "$LASTMILE_MAX_SELFTESTS_PER_HOUR" ] || return 1
+	{ [ -n "$recent" ] && printf '%s\n' "$recent"; echo "$now"; } >"$SENT_LOG.tmp" && mv -f "$SENT_LOG.tmp" "$SENT_LOG"
+}
+
 # Fetches self-test tasks, sends each SMS from the requested SIM slot, and
 # buffers the result for the server. Every field is checked before use: the
 # number must be a Kenyan mobile, the slot 0-3 and the text a short
@@ -314,7 +344,10 @@ do_tasks() {
 		sent_at=$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)
 		ok=true
 		err=""
-		if ! termux-sms-send -n "$to" -s "$slot" "$body" >/dev/null 2>&1; then
+		if ! selftest_allowed "$to"; then
+			ok=false
+			err="refused by the phone's own limits"
+		elif ! termux-sms-send -n "$to" -s "$slot" "$body" </dev/null >/dev/null 2>&1; then
 			ok=false
 			err="termux-sms-send failed"
 		fi
