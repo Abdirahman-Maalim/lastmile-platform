@@ -57,10 +57,15 @@ type Rules struct {
 	// NetworkFailRatio is the share of failed self-tests that means the
 	// network is at fault.
 	NetworkFailRatio float64
+	// MinNetworkFailures is the fewest failed self-tests that can blame the
+	// network. One failure is too little either way: a single flaky
+	// self-test must neither excuse a client nor blame it, so the run is
+	// unknown instead.
+	MinNetworkFailures int
 }
 
 // DefaultRules are used unless configured otherwise.
-var DefaultRules = Rules{MinSelfTests: 2, NetworkFailRatio: 0.5}
+var DefaultRules = Rules{MinSelfTests: 2, NetworkFailRatio: 0.5, MinNetworkFailures: 2}
 
 // Decision is a classification with the reason and the facts behind it.
 type Decision struct {
@@ -93,6 +98,10 @@ func (r Rules) Decide(in Inputs) Decision {
 		return d(Network, "our own self-test was "+string(in.Outcome))
 	case in.SelfTestsTotal < r.MinSelfTests:
 		return d(Unknown, fmt.Sprintf("only %d self-tests on this network in the window", in.SelfTestsTotal))
+	case float64(in.SelfTestsFailed) >= r.NetworkFailRatio*float64(in.SelfTestsTotal) &&
+		in.SelfTestsFailed < r.MinNetworkFailures:
+		return d(Unknown, fmt.Sprintf("%d of %d self-tests on this network failed: too little to blame either side",
+			in.SelfTestsFailed, in.SelfTestsTotal))
 	case float64(in.SelfTestsFailed) >= r.NetworkFailRatio*float64(in.SelfTestsTotal):
 		return d(Network, fmt.Sprintf("%d of %d self-tests on this network also failed", in.SelfTestsFailed, in.SelfTestsTotal))
 	default:

@@ -14,7 +14,7 @@ Build with the newest supported Go release so standard-library security fixes ar
 
 | Command | Purpose |
 |---|---|
-| `lastmile migrate` | Apply pending migrations as the owner role and grant the runtime role its privileges, then exit. Run before each new version starts. Safe to run twice and safe if two run at once (advisory lock, gives up after 60 s). |
+| `lastmile migrate` | Apply pending migrations as the owner role and grant the runtime role its privileges, then exit. Run before each new version starts. Safe to run twice and safe if two run at once (advisory lock, gives up after 60 s). Apply migrations only this way, never with `psql -f`: each file must run inside one transaction with the system scope set, which this command does. |
 | `lastmile serve` | Run the API and background workers as the runtime role. Refuses to start if a migration is pending. Stops gracefully on SIGTERM (up to 15 s). |
 | `lastmile admin ...` | Operator commands (clients, API keys, probes, SIMs). Run inside the container, for example `docker exec -it lastmile lastmile admin probe list`. Set `LASTMILE_ADMIN_ACTOR` to your name so the audit log shows who acted. |
 | `lastmile report --client ID [--month 2026-12] [--format text\|html]` | A client's monthly delivery report, from the daily summaries. HTML is self-contained, for email or print to PDF. |
@@ -76,6 +76,9 @@ For point-in-time recovery, archive WAL continuously (for example WAL-G or pgBac
 - Liveness: `GET /healthz` on either port.
 - Readiness: `GET /readyz` on the internal port (fails when the database is unreachable).
 - Metrics: `GET /metrics` on the internal port. `lastmile_worker_runs_total{result="error"}` rising means a background job is failing.
+- Dead-man alerts, from outside the server, because a dead server sends no alerts of its own:
+    - In Grafana Cloud, alert when metrics from the server stop arriving (`absent(lastmile_probe_heartbeats_total)` for 5 minutes), and per worker when `lastmile_worker_runs_total{result="ok"}` has not increased for 10 minutes.
+    - A cron job on the server that pings a Healthchecks.io check only when `GET /readyz` on the internal port succeeds. If the server, its network or the database stops, the pings stop and Healthchecks alerts.
 
 More metrics and suggested alert rules are added as features land; see the end of this file.
 
@@ -142,6 +145,11 @@ Turn self-tests on with `lastmile admin selftest enable --networks safaricom,air
 
 ## Known limits
 
+- Self-tests are SMS between our own SIMs, so they show whether a network delivers SMS to its subscribers. They do not use the bulk (A2P) routes that client OTPs travel, and no SIM abroad sends international test traffic yet. A `network` verdict means the network itself was failing, not a particular sender route.
+- A network is blamed only when at least 2 self-tests in the window failed and they are at least half of all self-tests there. One failed self-test on its own makes the run `unknown`, so a single flaky self-test neither excuses nor blames a client.
+- Oracle can reclaim Always Free compute it considers idle. This server is never idle, but keep backups restorable on another host (see the restore drill in [runbooks.md](runbooks.md)).
+- Admin commands run inside the container, so the operator needs a shell on the server: SSH through Cloudflare Access/Tunnel or the Oracle Cloud console. There is no admin web API by design.
+- Usage counts, reports and retention all use Nairobi days (UTC+3).
 - Phones report receive times to the second, so delays are measured to about one second.
 - Each client test has its SIM to itself while it waits, so one client's SMS can never be counted for another's test. With few SIMs per network, tests that find every SIM busy are skipped (`lastmile_schedule_no_sim_total`); add SIMs as clients grow.
 - When a client endpoint gives no answer at all, the run is classified `unknown`, because the cause could be our own network. Watch `lastmile_classifications_total{class="unknown"}`.

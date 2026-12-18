@@ -397,7 +397,7 @@ func init() {
 	register("usage show", "--client CLIENT_ID [--month 2026-12]   (counts for invoicing)", func(ctx context.Context, e Env, args []string) error {
 		fs := newFlags("usage show")
 		client := fs.String("client", "", "")
-		month := fs.String("month", time.Now().UTC().Format("2006-01"), "")
+		month := fs.String("month", time.Now().In(store.Nairobi).Format("2006-01"), "")
 		if err := parse(fs, args, "client"); err != nil {
 			return err
 		}

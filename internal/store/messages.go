@@ -51,6 +51,12 @@ func (s *SystemTx) IngestSMS(ctx context.Context, probeID string, offsetMS int64
 	// symmetric so the result does not depend on upload order.
 	var dupOf *string
 	if simID != nil {
+		// Serialise ingest per SIM until commit, so two uploads of the same
+		// network duplicate at once cannot both be stored as originals.
+		if _, err = s.q.ExecContext(ctx,
+			`SELECT pg_advisory_xact_lock(hashtextextended('lastmile.sim:' || $1::text, 0))`, *simID); err != nil {
+			return res, err
+		}
 		err = s.q.QueryRowContext(ctx, `
 			SELECT id FROM messages
 			WHERE sim_id = $1 AND body_hash = $2 AND sender = $3 AND duplicate_of IS NULL

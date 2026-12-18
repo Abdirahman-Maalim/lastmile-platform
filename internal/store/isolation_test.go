@@ -190,6 +190,9 @@ func TestClientScopeCannotEscalate(t *testing.T) {
 	attempt("create a self-test plan",
 		`INSERT INTO test_plans (client_id, name, kind, trigger_kind, networks, interval_seconds)
 		 VALUES ($1, 'x', 'self', 'manual', ARRAY['safaricom'], 300)`, a.ID)
+	attempt("make our phones send its SMS",
+		`INSERT INTO test_plans (client_id, name, trigger_kind, networks, interval_seconds)
+		 VALUES ($1, 'x', 'probe_sms', ARRAY['safaricom'], 300)`, a.ID)
 	attempt("mint an API key",
 		`INSERT INTO api_keys (client_id, prefix, secret_hash, name) VALUES ($1, 'zzzzzzzz', '\x00', 'x')`, a.ID)
 	attempt("forge usage",
@@ -232,6 +235,15 @@ func TestClientScopeCannotEscalate(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("incident linked to another client's plan")
+	}
+	// Nor can the system scope give a client plan a phone-sent trigger.
+	err = db.System(ctx, func(tx *store.SystemTx) error {
+		return tx.ExecForTest(ctx,
+			`INSERT INTO test_plans (client_id, name, trigger_kind, networks, interval_seconds)
+			 VALUES ($1, 'x', 'probe_sms', ARRAY['safaricom'], 300)`, a.ID)
+	})
+	if err == nil {
+		t.Fatal("client plan created with trigger_kind probe_sms")
 	}
 	// The same insert with matching client and plan works.
 	err = db.System(ctx, func(tx *store.SystemTx) error {

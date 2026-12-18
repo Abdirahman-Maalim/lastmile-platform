@@ -54,7 +54,7 @@ POST /v1/plans
 | `code_pattern` | Optional regular expression for the code. Empty means any 4 to 8 digit code. Use a capture group if the code is part of a longer match. |
 | `networks` | Any of `safaricom`, `airtel`, `telkom`. Each run tests one message per network. |
 | `interval_seconds` | How often to test (60 to 86400). |
-| `late_after_seconds` | Delivered after this many seconds counts as late. |
+| `late_after_seconds` | Delivered after this many seconds counts as late. Time is measured from the moment we call your endpoint, so it includes your endpoint's own response time: what your user waits after asking for a code. |
 | `timeout_seconds` | Not delivered within this many seconds counts as missing (30 to 3600). |
 
 **Each test message must be different.** The same text from the same sender within 10 minutes is treated as one message delivered twice. Real one-time codes are different every time; for fixed texts, include `{{run_id}}` or a counter.
@@ -92,7 +92,7 @@ Other plan calls: `GET /v1/plans`, `GET /v1/plans/{id}`, `PUT /v1/plans/{id}` (f
 ## Alerts
 
 - `PUT /v1/settings/alert-email` with `{"email": "noc@yourcompany.com"}` (or `""` to stop email alerts).
-- `PUT /v1/settings/webhook` with `{"url": "https://hooks.yourcompany.com/lastmile"}` returns a `signing_secret` **once**. Setting the webhook again issues a new secret. `DELETE /v1/settings/webhook` stops webhooks.
+- `PUT /v1/settings/webhook` with `{"url": "https://hooks.yourcompany.com/lastmile"}` (a public https address on port 443 or 8443) returns a `signing_secret` **once**. Setting the webhook again issues a new secret. `DELETE /v1/settings/webhook` stops webhooks.
 - `GET /v1/webhook-deliveries` shows recent deliveries and errors.
 
 Webhooks are `POST` requests with a JSON body:

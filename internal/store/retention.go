@@ -9,6 +9,10 @@ import (
 // ReportTimeZone is the zone days are counted in for reports and summaries.
 const ReportTimeZone = "Africa/Nairobi"
 
+// Nairobi is ReportTimeZone as a Go location. Kenya has no daylight saving,
+// so a fixed UTC+3 zone is exact and needs no time zone database.
+var Nairobi = time.FixedZone("EAT", 3*60*60)
+
 // AggregateRunStats (re)computes daily summaries for every Nairobi day from
 // the day of `from` to the day of `to`, inclusive. Existing rows for those
 // days are replaced, including rows whose plan or network no longer has

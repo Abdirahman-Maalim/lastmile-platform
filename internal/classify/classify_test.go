@@ -18,6 +18,9 @@ func TestDecisionTable(t *testing.T) {
 		{"self-test send failure is ours", Inputs{Outcome: TriggerFailed, ProbeHealthy: true, SelfTest: true}, Probe},
 		{"failed self-test means network", Inputs{Outcome: Missing, ProbeHealthy: true, SelfTest: true}, Network},
 		{"not enough evidence", Inputs{Outcome: Missing, ProbeHealthy: true, SelfTestsTotal: 1}, Unknown},
+		{"one flaky self-test of two blames no one", Inputs{Outcome: Missing, ProbeHealthy: true, SelfTestsTotal: 2, SelfTestsFailed: 1}, Unknown},
+		{"two of two failed is the network", Inputs{Outcome: Missing, ProbeHealthy: true, SelfTestsTotal: 2, SelfTestsFailed: 2}, Network},
+		{"one of three failed still points at the client", Inputs{Outcome: Missing, ProbeHealthy: true, SelfTestsTotal: 3, SelfTestsFailed: 1}, Client},
 		{"network down", Inputs{Outcome: Missing, ProbeHealthy: true, SelfTestsTotal: 4, SelfTestsFailed: 2}, Network},
 		{"client route", Inputs{Outcome: Late, ProbeHealthy: true, SelfTestsTotal: 4, SelfTestsFailed: 1}, Client},
 	}

@@ -578,7 +578,7 @@ func (h *Handler) listIncidents(w http.ResponseWriter, r *http.Request, c caller
 func (h *Handler) usage(w http.ResponseWriter, r *http.Request, c caller) {
 	month := r.URL.Query().Get("month")
 	if month == "" {
-		month = h.Now().UTC().Format("2006-01")
+		month = h.Now().In(store.Nairobi).Format("2006-01")
 	}
 	start, err := time.Parse("2006-01", month)
 	if err != nil {
