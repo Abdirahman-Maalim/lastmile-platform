@@ -17,6 +17,7 @@ Build with the newest supported Go release so standard-library security fixes ar
 | `lastmile migrate` | Apply pending migrations as the owner role and grant the runtime role its privileges, then exit. Run before each new version starts. Safe to run twice and safe if two run at once (advisory lock, gives up after 60 s). |
 | `lastmile serve` | Run the API and background workers as the runtime role. Refuses to start if a migration is pending. Stops gracefully on SIGTERM (up to 15 s). |
 | `lastmile admin ...` | Operator commands (clients, API keys, probes, SIMs). Run inside the container, for example `docker exec -it lastmile lastmile admin probe list`. Set `LASTMILE_ADMIN_ACTOR` to your name so the audit log shows who acted. |
+| `lastmile report --client ID [--month 2026-12] [--format text\|html]` | A client's monthly delivery report, from the daily summaries. HTML is self-contained, for email or print to PDF. |
 | `lastmile version` | Print the build version. |
 
 ## Ports
@@ -110,6 +111,7 @@ Phones reach the server from mobile networks, so the probe routes must be reacha
 | `lastmile_emails_total{result}` | Email attempts | `failed` above zero: check SMTP |
 | `lastmile_hosted_sms_total` | SMS forwarded to testing platforms | |
 | `lastmile_api_requests_total{route,status}` | Client API requests | `5xx` above zero |
+| `lastmile_retention_removed_total{kind}` | Records removed or cleared by retention | `lastmile_worker_runs_total{worker="retention",result="error"}` above zero |
 
 ## Background workers
 
@@ -125,10 +127,18 @@ All run inside `lastmile serve`. Each step uses short transactions with `SKIP LO
 | `announce` | `LASTMILE_NOTIFY_EVERY` | Queues a webhook and an email for each incident that opened or closed. Client incidents go to the client; network and probe incidents to `LASTMILE_OWNER_EMAIL`. |
 | `webhooks` | `LASTMILE_NOTIFY_EVERY` | Sends signed webhooks (alerts and hosted SMS), retrying for about 3 hours; payloads are deleted once delivered or given up. |
 | `emails` | `LASTMILE_NOTIFY_EVERY` | Sends queued email through SMTP with STARTTLS (required), with the same retries. |
+| `retention` | `LASTMILE_RETENTION_EVERY` | Re-summarises the last 6 days per plan and network, deletes the text of messages that never matched a test after 2 hours, raw runs and messages after `LASTMILE_RAW_RETENTION_DAYS` (whole days), and finished outbox rows after 30 days. Summaries, usage, incidents and the audit log are kept. |
 
 ## Self-tests cost airtime
 
 Turn self-tests on with `lastmile admin selftest enable --networks safaricom,airtel,telkom --interval 600`. Each network gets one SMS per interval, so 3 networks every 10 minutes is about 430 SMS a day. Put the sending SIMs on a daily or monthly SMS bundle. Without self-tests, failures are classified `unknown` and no client is ever alerted.
+
+## Other documents
+
+- [api.md](api.md): the client API, for clients.
+- [terms-of-use.md](terms-of-use.md): the terms clients accept (draft for legal review).
+- [runbooks.md](runbooks.md): what to do when things go wrong, and the restore drill.
+- [dpia.md](dpia.md): data protection impact assessment template for the ODPC.
 
 ## Known limits
 

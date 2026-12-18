@@ -23,12 +23,12 @@ One Go binary runs the API and the background workers. Postgres holds all state,
 
 | Path | What it is |
 |---|---|
-| `cmd/lastmile/` | The server binary: `serve`, `migrate` and admin commands |
+| `cmd/lastmile/` | The server binary: `serve`, `migrate`, `admin` and `report` |
 | `cmd/probe-sim/` | A fake phone for demos and end-to-end tests |
 | `internal/` | Application code, one package per job (see each package's doc comment) |
 | `migrations/` | SQL migrations, applied in order by `lastmile migrate` |
 | `probe/termux/` | The script that runs on each probe phone, and its setup checklist |
-| `docs/` | Handoff notes for deployment, API, terms, runbooks and data protection |
+| `docs/` | [Deployment handoff](docs/handoff.md), [client API](docs/api.md), [terms of use](docs/terms-of-use.md), [runbooks](docs/runbooks.md), [DPIA template](docs/dpia.md) |
 
 ## Security model, in short
 

@@ -105,6 +105,26 @@ func (r Raw) Count(query string, args ...any) int {
 	return n
 }
 
+// Exec runs a statement in system scope.
+func (r Raw) Exec(query string, args ...any) {
+	r.t.Helper()
+	ctx := context.Background()
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `SELECT set_config('lastmile.scope', 'system', true)`); err != nil {
+		r.t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+		r.t.Fatalf("%s: %v", query, err)
+	}
+	if err := tx.Commit(); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
 // NewWithRaw is New plus a Raw helper on the same schema.
 func NewWithRaw(t testing.TB) (*store.DB, Raw) {
 	t.Helper()
