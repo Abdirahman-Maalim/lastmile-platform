@@ -2,21 +2,25 @@
 //
 //	lastmile serve     run the API and background workers
 //	lastmile migrate   apply database migrations and exit
+//	lastmile admin     operator commands (clients, keys, probes, SIMs)
 //	lastmile version   print the version
-//
-// Admin commands are listed by running lastmile with no arguments.
 package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
 
+	"github.com/Abdirahman-Maalim/lastmile-platform/internal/admin"
 	"github.com/Abdirahman-Maalim/lastmile-platform/internal/app"
 	"github.com/Abdirahman-Maalim/lastmile-platform/internal/config"
+	"github.com/Abdirahman-Maalim/lastmile-platform/internal/ingest"
+	"github.com/Abdirahman-Maalim/lastmile-platform/internal/secure"
 	"github.com/Abdirahman-Maalim/lastmile-platform/internal/store"
 	"github.com/Abdirahman-Maalim/lastmile-platform/migrations"
 )
@@ -34,6 +38,7 @@ func usage() error {
 commands:
   serve      run the API and background workers
   migrate    apply database migrations and exit
+  admin      operator commands (run "lastmile admin" to list them)
   version    print the version
 `)
 	return fmt.Errorf("no command given")
@@ -95,8 +100,25 @@ func run(args []string) error {
 		if err != nil {
 			return err
 		}
+		probes := ingest.New(db, a.Keys, log, a.Metrics, a.IPs, cfg.ProbeRatePerMinute)
 		log.Info("starting", "version", app.Version, "env", cfg.Env)
-		return a.Run(ctx, a.PublicHandler(nil))
+		return a.Run(ctx, a.PublicHandler(func(mux *http.ServeMux) {
+			probes.Routes(mux)
+		}))
+	case "admin":
+		keys, err := secure.NewKeys(cfg.DataKey)
+		if err != nil {
+			return err
+		}
+		actor := os.Getenv("LASTMILE_ADMIN_ACTOR")
+		if actor == "" {
+			actor = "admin-cli"
+		}
+		err = admin.Run(ctx, admin.Env{DB: db, Keys: keys, Out: os.Stdout, Actor: actor}, args[1:])
+		if errors.Is(err, admin.ErrUsage) {
+			fmt.Fprint(os.Stderr, admin.Usage())
+		}
+		return err
 	default:
 		return usage()
 	}
