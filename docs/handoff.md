@@ -150,7 +150,6 @@ Turn self-tests on with `lastmile admin selftest enable --networks safaricom,air
 - Oracle can reclaim Always Free compute it considers idle. This server is never idle, but keep backups restorable on another host (see the restore drill in [runbooks.md](runbooks.md)).
 - Admin commands run inside the container, so the operator needs a shell on the server: SSH through Cloudflare Access/Tunnel or the Oracle Cloud console. There is no admin web API by design.
 - Usage counts, reports and retention all use Nairobi days (UTC+3).
-
 - Phones report receive times to the second, so delays are measured to about one second.
 - Each client test has its SIM to itself while it waits, so one client's SMS can never be counted for another's test. With few SIMs per network, tests that find every SIM busy are skipped (`lastmile_schedule_no_sim_total`); add SIMs as clients grow.
 - When a client endpoint gives no answer at all, the run is classified `unknown`, because the cause could be our own network. Watch `lastmile_classifications_total{class="unknown"}`.

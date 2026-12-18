@@ -319,10 +319,20 @@ func (h *Handler) ingestEvents(w http.ResponseWriter, r *http.Request, probeID s
 		httpx.WriteError(w, http.StatusTooManyRequests, "event budget exceeded; keep the events and retry later")
 		return
 	}
-	// A fixed order keeps concurrent retries of the same batch from
-	// deadlocking, and stores the earliest copy of a duplicate first.
+	// A fixed order, SIM slot first, means every batch takes the per-SIM
+	// ingest locks in the same order (no deadlocks between overlapping
+	// uploads), and stores the earliest copy of a duplicate first.
+	slotOf := func(p *int) int {
+		if p == nil {
+			return -1
+		}
+		return *p
+	}
 	sort.SliceStable(req.Events, func(i, j int) bool {
 		a, b := req.Events[i], req.Events[j]
+		if sa, sb := slotOf(a.Slot), slotOf(b.Slot); sa != sb {
+			return sa < sb
+		}
 		if !a.ReceivedAt.Equal(b.ReceivedAt) {
 			return a.ReceivedAt.Before(b.ReceivedAt)
 		}

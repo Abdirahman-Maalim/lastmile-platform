@@ -151,7 +151,22 @@ func TestConcurrentDuplicateIngest(t *testing.T) {
 			return err
 		})
 	}()
-	time.Sleep(200 * time.Millisecond) // let the second upload reach the lock
+	// Release the first upload only once the second is waiting on the lock,
+	// so the test always exercises it.
+	for i := 0; ; i++ {
+		n, err := db.CountUnscopedForTest(ctx,
+			`SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n > 0 {
+			break
+		}
+		if i == 500 {
+			t.Fatal("second upload never waited on the per-SIM lock")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	close(release)
 	if err := <-firstDone; err != nil {
 		t.Fatal(err)
