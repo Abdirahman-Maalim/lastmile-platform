@@ -3,12 +3,14 @@
 //	lastmile serve     run the API and background workers
 //	lastmile migrate   apply database migrations and exit
 //	lastmile admin     operator commands (clients, keys, probes, SIMs)
+//	lastmile report    a client's monthly delivery report
 //	lastmile version   print the version
 package main
 
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -25,6 +27,8 @@ import (
 	"github.com/Abdirahman-Maalim/lastmile-platform/internal/ingest"
 	"github.com/Abdirahman-Maalim/lastmile-platform/internal/netguard"
 	"github.com/Abdirahman-Maalim/lastmile-platform/internal/notify"
+	"github.com/Abdirahman-Maalim/lastmile-platform/internal/report"
+	"github.com/Abdirahman-Maalim/lastmile-platform/internal/retention"
 	"github.com/Abdirahman-Maalim/lastmile-platform/internal/secure"
 	"github.com/Abdirahman-Maalim/lastmile-platform/internal/store"
 	"github.com/Abdirahman-Maalim/lastmile-platform/internal/terms"
@@ -45,6 +49,7 @@ commands:
   serve      run the API and background workers
   migrate    apply database migrations and exit
   admin      operator commands (run "lastmile admin" to list them)
+  report     a client's monthly report: report --client ID [--month 2026-12] [--format text|html]
   version    print the version
 `)
 	return fmt.Errorf("no command given")
@@ -127,11 +132,32 @@ func run(args []string) error {
 		a.AddWorker(app.Worker{Name: "announce", Every: cfg.NotifyEvery, Run: notifier.Announce})
 		a.AddWorker(app.Worker{Name: "webhooks", Every: cfg.NotifyEvery, Run: notifier.DeliverWebhooks})
 		a.AddWorker(app.Worker{Name: "emails", Every: cfg.NotifyEvery, Run: notifier.DeliverEmails})
+		ret := retention.New(db, log, a.Metrics, retention.Settings{RawDays: cfg.RawRetentionDays})
+		a.AddWorker(app.Worker{Name: "retention", Every: cfg.RetentionEvery, Run: ret.Run})
 		log.Info("starting", "version", app.Version, "env", cfg.Env)
 		return a.Run(ctx, a.PublicHandler(func(mux *http.ServeMux) {
 			probes.Routes(mux)
 			clients.Routes(mux)
 		}))
+	case "report":
+		fs := flag.NewFlagSet("report", flag.ContinueOnError)
+		client := fs.String("client", "", "client ID")
+		month := fs.String("month", time.Now().In(time.FixedZone("EAT", 3*3600)).Format("2006-01"), "month, like 2026-12")
+		format := fs.String("format", "text", "text or html")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if *client == "" || (*format != "text" && *format != "html") {
+			return fmt.Errorf("usage: lastmile report --client ID [--month 2026-12] [--format text|html]")
+		}
+		r, err := report.Build(ctx, db, *client, *month, time.Now())
+		if err != nil {
+			return err
+		}
+		if *format == "html" {
+			return r.HTML(os.Stdout)
+		}
+		return r.Text(os.Stdout)
 	case "admin":
 		keys, err := secure.NewKeys(cfg.DataKey)
 		if err != nil {
