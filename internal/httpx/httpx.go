@@ -168,7 +168,22 @@ func NewLimiter(perMinute int) *Limiter {
 }
 
 // Allow reports whether a request for key may proceed.
-func (l *Limiter) Allow(key string) bool {
+func (l *Limiter) Allow(key string) bool { return l.AllowN(key, 1) }
+
+// Exhausted reports, without using a token, whether key is out of tokens.
+// It lets callers refuse early, before doing expensive work.
+func (l *Limiter) Exhausted(key string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	b, ok := l.buckets[key]
+	if !ok {
+		return false
+	}
+	return b.tokens+l.now().Sub(b.last).Seconds()*l.rate < 1
+}
+
+// AllowN reports whether n units for key may proceed, and uses them if so.
+func (l *Limiter) AllowN(key string, n int) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.now()
@@ -188,11 +203,18 @@ func (l *Limiter) Allow(key string) bool {
 		b.tokens = l.burst
 	}
 	b.last = now
-	if b.tokens < 1 {
+	if b.tokens < float64(n) {
 		return false
 	}
-	b.tokens--
+	b.tokens -= float64(n)
 	return true
+}
+
+// NewLimiterBurst is NewLimiter with an explicit burst size.
+func NewLimiterBurst(perMinute, burst int) *Limiter {
+	l := NewLimiter(perMinute)
+	l.burst = float64(burst)
+	return l
 }
 
 // sweepLocked drops buckets that have fully refilled; they hold no state.

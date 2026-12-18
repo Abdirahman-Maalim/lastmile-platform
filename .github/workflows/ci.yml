@@ -121,3 +121,7 @@ jobs:
             # shellcheck disable=SC2086 # word splitting is intended here
             shellcheck --severity=style $files
           fi
+      - name: Phone script checksums are current
+        run: |
+          cd probe/termux
+          sha256sum -c SHA256SUMS || { echo "Run: (cd probe/termux && sha256sum lastmile-probe.sh boot-lastmile.sh config.env.example > SHA256SUMS)"; exit 1; }

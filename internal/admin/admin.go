@@ -1,0 +1,406 @@
+// Package admin implements the operator commands run with "lastmile admin".
+// They run on the server (for example with docker exec), so there is no
+// admin HTTP API to attack. Every change is written to the audit log.
+package admin
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"slices"
+	"strings"
+
+	"github.com/Abdirahman-Maalim/lastmile-platform/internal/secure"
+	"github.com/Abdirahman-Maalim/lastmile-platform/internal/sms"
+	"github.com/Abdirahman-Maalim/lastmile-platform/internal/store"
+)
+
+// Env is what the commands need.
+type Env struct {
+	DB    *store.DB
+	Keys  *secure.Keys
+	Out   io.Writer
+	Actor string // recorded in the audit log
+}
+
+type command struct {
+	usage string
+	run   func(ctx context.Context, e Env, args []string) error
+}
+
+var commands = map[string]command{}
+
+func register(name, usage string, run func(ctx context.Context, e Env, args []string) error) {
+	commands[name] = command{usage: usage, run: run}
+}
+
+// Usage lists the commands.
+func Usage() string {
+	names := make([]string, 0, len(commands))
+	for n := range commands {
+		names = append(names, n)
+	}
+	slices.Sort(names)
+	var b strings.Builder
+	b.WriteString("admin commands:\n")
+	for _, n := range names {
+		fmt.Fprintf(&b, "  lastmile admin %s %s\n", n, commands[n].usage)
+	}
+	return b.String()
+}
+
+// ErrUsage means the arguments were wrong; the caller prints Usage.
+var ErrUsage = errors.New("usage")
+
+// Run executes "lastmile admin <group> <action> [flags]".
+func Run(ctx context.Context, e Env, args []string) error {
+	if len(args) < 2 {
+		return ErrUsage
+	}
+	c, ok := commands[args[0]+" "+args[1]]
+	if !ok {
+		return ErrUsage
+	}
+	return c.run(ctx, e, args[2:])
+}
+
+func newFlags(name string) *flag.FlagSet {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	return fs
+}
+
+func parse(fs *flag.FlagSet, args []string, required ...string) error {
+	if err := fs.Parse(args); err != nil {
+		return fmt.Errorf("%w: %w", ErrUsage, err)
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("%w: unexpected argument %q", ErrUsage, fs.Arg(0))
+	}
+	for _, r := range required {
+		if fs.Lookup(r).Value.String() == "" {
+			return fmt.Errorf("%w: --%s is required", ErrUsage, r)
+		}
+	}
+	return nil
+}
+
+func printJSON(w io.Writer, v any) error {
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	return enc.Encode(v)
+}
+
+func checkLen(name, v string, max int) error {
+	if len(v) == 0 || len(v) > max {
+		return fmt.Errorf("--%s must be 1 to %d characters", name, max)
+	}
+	return nil
+}
+
+func oneOf(name, v string, allowed ...string) error {
+	if !slices.Contains(allowed, v) {
+		return fmt.Errorf("--%s must be one of: %s", name, strings.Join(allowed, ", "))
+	}
+	return nil
+}
+
+func init() {
+	// Clients ----------------------------------------------------------------
+	register("client create", "--name NAME [--plan pilot] [--email ADDRESS]", func(ctx context.Context, e Env, args []string) error {
+		fs := newFlags("client create")
+		name := fs.String("name", "", "")
+		plan := fs.String("plan", "pilot", "")
+		email := fs.String("email", "", "")
+		if err := parse(fs, args, "name"); err != nil {
+			return err
+		}
+		if err := checkLen("name", *name, 200); err != nil {
+			return err
+		}
+		if err := checkLen("plan", *plan, 50); err != nil {
+			return err
+		}
+		if *email != "" && (len(*email) > 320 || !strings.Contains(*email, "@")) {
+			return errors.New("--email is not a valid address")
+		}
+		return e.DB.System(ctx, func(tx *store.SystemTx) error {
+			c, err := tx.CreateClient(ctx, *name, *plan, *email)
+			if err != nil {
+				return err
+			}
+			if err := tx.Audit(ctx, e.Actor, c.ID, "client.create", map[string]any{"name": c.Name, "plan": c.Plan}); err != nil {
+				return err
+			}
+			return printJSON(e.Out, c)
+		})
+	})
+	register("client list", "", func(ctx context.Context, e Env, args []string) error {
+		if err := parse(newFlags("client list"), args); err != nil {
+			return err
+		}
+		return e.DB.System(ctx, func(tx *store.SystemTx) error {
+			cs, err := tx.ListClients(ctx)
+			if err != nil {
+				return err
+			}
+			return printJSON(e.Out, cs)
+		})
+	})
+	for _, action := range []string{"suspend", "activate"} {
+		status := map[string]string{"suspend": "suspended", "activate": "active"}[action]
+		register("client "+action, "--id CLIENT_ID", func(ctx context.Context, e Env, args []string) error {
+			fs := newFlags("client " + action)
+			id := fs.String("id", "", "")
+			if err := parse(fs, args, "id"); err != nil {
+				return err
+			}
+			return e.DB.System(ctx, func(tx *store.SystemTx) error {
+				if err := tx.SetClientStatus(ctx, *id, status); err != nil {
+					return err
+				}
+				_, err := fmt.Fprintf(e.Out, "client %s is now %s\n", *id, status)
+				if err != nil {
+					return err
+				}
+				return tx.Audit(ctx, e.Actor, *id, "client."+action, nil)
+			})
+		})
+	}
+
+	// API keys ---------------------------------------------------------------
+	register("key create", "--client CLIENT_ID --name NAME", func(ctx context.Context, e Env, args []string) error {
+		fs := newFlags("key create")
+		client := fs.String("client", "", "")
+		name := fs.String("name", "", "")
+		if err := parse(fs, args, "client", "name"); err != nil {
+			return err
+		}
+		if err := checkLen("name", *name, 100); err != nil {
+			return err
+		}
+		return e.DB.System(ctx, func(tx *store.SystemTx) error {
+			c, err := tx.GetClient(ctx, *client)
+			if err != nil {
+				return err
+			}
+			if c.Internal {
+				return errors.New("the internal client cannot have API keys")
+			}
+			token, k, err := tx.CreateAPIKey(ctx, c.ID, *name)
+			if err != nil {
+				return err
+			}
+			if err := tx.Audit(ctx, e.Actor, c.ID, "key.create", map[string]any{"key_id": k.ID, "prefix": k.Prefix}); err != nil {
+				return err
+			}
+			_, err = fmt.Fprintf(e.Out, "API key for %s (shown once; give it to the client securely):\n%s\nkey id: %s\n", c.Name, token, k.ID)
+			return err
+		})
+	})
+	register("key list", "--client CLIENT_ID", func(ctx context.Context, e Env, args []string) error {
+		fs := newFlags("key list")
+		client := fs.String("client", "", "")
+		if err := parse(fs, args, "client"); err != nil {
+			return err
+		}
+		return e.DB.System(ctx, func(tx *store.SystemTx) error {
+			ks, err := tx.ListAPIKeys(ctx, *client)
+			if err != nil {
+				return err
+			}
+			return printJSON(e.Out, ks)
+		})
+	})
+	register("key revoke", "--id KEY_ID", func(ctx context.Context, e Env, args []string) error {
+		fs := newFlags("key revoke")
+		id := fs.String("id", "", "")
+		if err := parse(fs, args, "id"); err != nil {
+			return err
+		}
+		return e.DB.System(ctx, func(tx *store.SystemTx) error {
+			if err := tx.RevokeAPIKey(ctx, *id); err != nil {
+				return err
+			}
+			if err := tx.Audit(ctx, e.Actor, "", "key.revoke", map[string]any{"key_id": *id}); err != nil {
+				return err
+			}
+			_, err := fmt.Fprintf(e.Out, "key %s revoked\n", *id)
+			return err
+		})
+	})
+
+	// Probes -----------------------------------------------------------------
+	register("probe create", "--name NAME --town TOWN", func(ctx context.Context, e Env, args []string) error {
+		fs := newFlags("probe create")
+		name := fs.String("name", "", "")
+		town := fs.String("town", "", "")
+		if err := parse(fs, args, "name", "town"); err != nil {
+			return err
+		}
+		if err := checkLen("name", *name, 100); err != nil {
+			return err
+		}
+		if err := checkLen("town", *town, 100); err != nil {
+			return err
+		}
+		return e.DB.System(ctx, func(tx *store.SystemTx) error {
+			token, p, err := tx.CreateProbe(ctx, *name, *town)
+			if err != nil {
+				return err
+			}
+			if err := tx.Audit(ctx, e.Actor, "", "probe.create", map[string]any{"probe_id": p.ID, "name": p.Name}); err != nil {
+				return err
+			}
+			_, err = fmt.Fprintf(e.Out, "probe %s created (id %s)\ntoken (shown once; put it in the phone's config.env):\n%s\n", p.Name, p.ID, token)
+			return err
+		})
+	})
+	register("probe list", "", func(ctx context.Context, e Env, args []string) error {
+		if err := parse(newFlags("probe list"), args); err != nil {
+			return err
+		}
+		return e.DB.System(ctx, func(tx *store.SystemTx) error {
+			ps, err := tx.ListProbes(ctx)
+			if err != nil {
+				return err
+			}
+			return printJSON(e.Out, ps)
+		})
+	})
+	register("probe revoke", "--id PROBE_ID   (lost or retired phone: locks it out and retires its SIMs)", func(ctx context.Context, e Env, args []string) error {
+		fs := newFlags("probe revoke")
+		id := fs.String("id", "", "")
+		if err := parse(fs, args, "id"); err != nil {
+			return err
+		}
+		return e.DB.System(ctx, func(tx *store.SystemTx) error {
+			if err := tx.RevokeProbe(ctx, *id); err != nil {
+				return err
+			}
+			if err := tx.Audit(ctx, e.Actor, "", "probe.revoke", map[string]any{"probe_id": *id}); err != nil {
+				return err
+			}
+			_, err := fmt.Fprintf(e.Out, "probe %s revoked; its SIMs are retired\n", *id)
+			return err
+		})
+	})
+	register("probe rotate-token", "--id PROBE_ID", func(ctx context.Context, e Env, args []string) error {
+		fs := newFlags("probe rotate-token")
+		id := fs.String("id", "", "")
+		if err := parse(fs, args, "id"); err != nil {
+			return err
+		}
+		return e.DB.System(ctx, func(tx *store.SystemTx) error {
+			token, err := tx.RotateProbeToken(ctx, *id)
+			if err != nil {
+				return err
+			}
+			if err := tx.Audit(ctx, e.Actor, "", "probe.rotate_token", map[string]any{"probe_id": *id}); err != nil {
+				return err
+			}
+			_, err = fmt.Fprintf(e.Out, "new token (shown once; the old one no longer works):\n%s\n", token)
+			return err
+		})
+	})
+
+	// SIMs -------------------------------------------------------------------
+	register("sim add", "--probe PROBE_ID --slot 0 --network safaricom|airtel|telkom --msisdn 07XXXXXXXX [--role shared|dedicated|hosting|rotation] [--owner personal|company] [--registration-ref REF]",
+		func(ctx context.Context, e Env, args []string) error {
+			fs := newFlags("sim add")
+			probe := fs.String("probe", "", "")
+			slot := fs.Int("slot", -1, "")
+			network := fs.String("network", "", "")
+			msisdn := fs.String("msisdn", "", "")
+			role := fs.String("role", "shared", "")
+			owner := fs.String("owner", "personal", "")
+			ref := fs.String("registration-ref", "", "")
+			if err := parse(fs, args, "probe", "network", "msisdn"); err != nil {
+				return err
+			}
+			if *slot < 0 || *slot > 3 {
+				return errors.New("--slot must be 0 to 3")
+			}
+			if err := oneOf("network", *network, "safaricom", "airtel", "telkom"); err != nil {
+				return err
+			}
+			if err := oneOf("role", *role, "shared", "dedicated", "hosting", "rotation"); err != nil {
+				return err
+			}
+			if err := oneOf("owner", *owner, "personal", "company"); err != nil {
+				return err
+			}
+			if len(*ref) > 200 {
+				return errors.New("--registration-ref too long")
+			}
+			number, err := sms.NormalizeKenyanMSISDN(*msisdn)
+			if err != nil {
+				return err
+			}
+			return e.DB.System(ctx, func(tx *store.SystemTx) error {
+				sim, err := tx.AddSIM(ctx, e.Keys, store.NewSIM{
+					ProbeID: *probe, Slot: *slot, Network: *network, MSISDN: number,
+					Role: *role, Owner: *owner, RegistrationRef: *ref,
+				})
+				if errors.Is(err, store.ErrConflict) {
+					return errors.New("that number is already registered, or the slot already has an active SIM")
+				}
+				if err != nil {
+					return err
+				}
+				if err := tx.Audit(ctx, e.Actor, "", "sim.add", map[string]any{"sim_id": sim.ID, "probe_id": sim.ProbeID, "network": sim.Network}); err != nil {
+					return err
+				}
+				return printJSON(e.Out, sim)
+			})
+		})
+	register("sim list", "[--probe PROBE_ID]", func(ctx context.Context, e Env, args []string) error {
+		fs := newFlags("sim list")
+		probe := fs.String("probe", "", "")
+		if err := parse(fs, args); err != nil {
+			return err
+		}
+		return e.DB.System(ctx, func(tx *store.SystemTx) error {
+			sims, err := tx.ListSIMs(ctx, *probe)
+			if err != nil {
+				return err
+			}
+			type row struct {
+				store.SIM
+				Number string `json:"number"`
+			}
+			out := make([]row, 0, len(sims))
+			for _, s := range sims {
+				n, err := e.Keys.Decrypt(s.MSISDNEnc(), store.PurposeMSISDN)
+				if err != nil {
+					return err
+				}
+				out = append(out, row{SIM: s, Number: string(n)})
+			}
+			if err := tx.Audit(ctx, e.Actor, "", "sim.list", nil); err != nil {
+				return err
+			}
+			return printJSON(e.Out, out)
+		})
+	})
+	register("sim retire", "--id SIM_ID", func(ctx context.Context, e Env, args []string) error {
+		fs := newFlags("sim retire")
+		id := fs.String("id", "", "")
+		if err := parse(fs, args, "id"); err != nil {
+			return err
+		}
+		return e.DB.System(ctx, func(tx *store.SystemTx) error {
+			if err := tx.RetireSIM(ctx, *id); err != nil {
+				return err
+			}
+			if err := tx.Audit(ctx, e.Actor, "", "sim.retire", map[string]any{"sim_id": *id}); err != nil {
+				return err
+			}
+			_, err := fmt.Fprintf(e.Out, "sim %s retired\n", *id)
+			return err
+		})
+	})
+}
