@@ -314,7 +314,7 @@ END $$;
 DO $$
 DECLARE t text;
 BEGIN
-  FOREACH t IN ARRAY ARRAY['probes', 'sims', 'messages', 'audit_log'] LOOP
+  FOREACH t IN ARRAY ARRAY['probes', 'sims', 'messages'] LOOP
     EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
     EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', t);
     EXECUTE format(
@@ -322,6 +322,14 @@ BEGIN
       t || '_system_only', t);
   END LOOP;
 END $$;
+
+-- The audit log is append-only: anyone may add their own entries, only the
+-- system scope may read them, and nobody may change or delete them.
+ALTER TABLE audit_log ENABLE ROW LEVEL SECURITY;
+ALTER TABLE audit_log FORCE ROW LEVEL SECURITY;
+CREATE POLICY audit_log_read ON audit_log FOR SELECT USING (lastmile_is_system());
+CREATE POLICY audit_log_append ON audit_log FOR INSERT
+  WITH CHECK (lastmile_is_system() OR client_id = lastmile_client_id());
 
 -- The internal client that owns self-test plans.
 SET LOCAL lastmile.scope = 'system';
