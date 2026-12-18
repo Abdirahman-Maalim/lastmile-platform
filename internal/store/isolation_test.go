@@ -155,7 +155,9 @@ func TestAPIKeyAuthentication(t *testing.T) {
 		t.Fatalf("forged key accepted: %v", err)
 	}
 	// Suspended client.
-	_ = db.System(ctx, func(tx *store.SystemTx) error { return tx.SetClientStatus(ctx, clientID, "suspended") })
+	if err := db.System(ctx, func(tx *store.SystemTx) error { return tx.SetClientStatus(ctx, clientID, "suspended") }); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := auth(token); !errors.Is(err, store.ErrUnauthorized) {
 		t.Fatal("suspended client's key accepted")
 	}
@@ -164,5 +166,80 @@ func TestAPIKeyAuthentication(t *testing.T) {
 	_ = db.System(ctx, func(tx *store.SystemTx) error { return tx.RevokeAPIKey(ctx, keyID) })
 	if _, err := auth(token); !errors.Is(err, store.ErrUnauthorized) {
 		t.Fatal("revoked key accepted")
+	}
+}
+
+// Attacks reported by the independent review must now fail.
+func TestClientScopeCannotEscalate(t *testing.T) {
+	db := storetest.New(t)
+	ctx := context.Background()
+	a, b := twoClients(t, db)
+
+	attempt := func(name, query string, args ...any) {
+		t.Helper()
+		err := db.ForClient(ctx, a.ID, func(tx *store.ClientTx) error {
+			return tx.ExecForTest(ctx, query, args...)
+		})
+		if err == nil {
+			t.Errorf("%s: succeeded, want failure", name)
+		}
+	}
+	attempt("disable row-level security", `ALTER TABLE clients NO FORCE ROW LEVEL SECURITY`)
+	attempt("create a table", `CREATE TABLE evil (x int)`)
+	attempt("reactivate or upgrade itself", `UPDATE clients SET status = 'active', plan = 'enterprise' WHERE id = $1`, a.ID)
+	attempt("create a self-test plan",
+		`INSERT INTO test_plans (client_id, name, kind, trigger_kind, networks, interval_seconds)
+		 VALUES ($1, 'x', 'self', 'manual', ARRAY['safaricom'], 300)`, a.ID)
+	attempt("mint an API key",
+		`INSERT INTO api_keys (client_id, prefix, secret_hash, name) VALUES ($1, 'zzzzzzzz', '\x00', 'x')`, a.ID)
+	attempt("forge usage",
+		`INSERT INTO usage_daily (client_id, day, metric, count) VALUES ($1, current_date, 'test_runs', 0)`, a.ID)
+	attempt("rewrite the audit log", `DELETE FROM audit_log`)
+
+	// Updates that row-level security filters out change nothing.
+	err := db.ForClient(ctx, a.ID, func(tx *store.ClientTx) error {
+		if err := tx.ExecForTest(ctx, `UPDATE api_keys SET revoked_at = NULL`); err != nil {
+			return err
+		}
+		n, err := tx.CountForTest(ctx, `SELECT count(*) FROM api_keys WHERE client_id = $1`, a.ID)
+		if err != nil || n != 1 {
+			t.Errorf("client A key count changed: %d %v", n, err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Allowed: a client changing its own alert email and creating its own plan.
+	err = db.ForClient(ctx, a.ID, func(tx *store.ClientTx) error {
+		if err := tx.SetAlertEmail(ctx, "noc@a.example"); err != nil {
+			return err
+		}
+		return tx.ExecForTest(ctx,
+			`INSERT INTO test_plans (client_id, name, trigger_kind, networks, interval_seconds)
+			 VALUES ($1, 'ok', 'manual', ARRAY['safaricom'], 300)`, a.ID)
+	})
+	if err != nil {
+		t.Fatalf("allowed client write failed: %v", err)
+	}
+
+	// Even the system scope cannot link a run to another client's plan.
+	err = db.System(ctx, func(tx *store.SystemTx) error {
+		return tx.ExecForTest(ctx, `
+			INSERT INTO incidents (client_id, plan_id, scope, network, cause)
+			SELECT $2, p.id, 'client', 'safaricom', 'x' FROM test_plans p WHERE p.client_id = $1`, a.ID, b.ID)
+	})
+	if err == nil {
+		t.Fatal("incident linked to another client's plan")
+	}
+	// The same insert with matching client and plan works.
+	err = db.System(ctx, func(tx *store.SystemTx) error {
+		return tx.ExecForTest(ctx, `
+			INSERT INTO incidents (client_id, plan_id, scope, network, cause)
+			SELECT $1, p.id, 'client', 'safaricom', 'x' FROM test_plans p WHERE p.client_id = $1`, a.ID)
+	})
+	if err != nil {
+		t.Fatalf("valid incident rejected: %v", err)
 	}
 }

@@ -21,3 +21,8 @@ func (db *DB) CountUnscopedForTest(ctx context.Context, query string) (int, erro
 	err := db.sql.QueryRowContext(ctx, query).Scan(&n)
 	return n, err
 }
+
+func (s *SystemTx) ExecForTest(ctx context.Context, query string, args ...any) error {
+	_, err := s.q.ExecContext(ctx, query, args...)
+	return err
+}

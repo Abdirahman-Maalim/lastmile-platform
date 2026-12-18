@@ -7,17 +7,27 @@
 --      client_id. A transaction sees a client's rows only when
 --      lastmile.client_id is set to that client, or when lastmile.scope is
 --      'system' (background workers and admin commands).
--- FORCE ROW LEVEL SECURITY makes the policies apply to the table owner too,
--- so the app must never connect as a superuser or a BYPASSRLS role. The
--- server refuses to start if it does.
+-- Client scopes get only the commands they need (mostly read-only), and
+-- triggers stop them changing control fields such as status or plan.
+--
+-- The app connects as a separate runtime role that does not own these
+-- tables, so it cannot switch row-level security off or change the schema.
+-- Migrations run as the owner role and grant the runtime role only the
+-- table privileges it needs. The server refuses to start as a superuser,
+-- a BYPASSRLS role or a role that owns tables.
+--
+-- Row-level security protects against a query that forgets its client
+-- filter. It is not a defence against SQL injection (an injected query
+-- could set lastmile.scope itself); that is prevented by using only
+-- parameterised queries, everywhere.
 
 CREATE FUNCTION lastmile_is_system() RETURNS boolean
-LANGUAGE sql STABLE AS $$
+LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
   SELECT coalesce(current_setting('lastmile.scope', true), '') = 'system'
 $$;
 
 CREATE FUNCTION lastmile_client_id() RETURNS uuid
-LANGUAGE sql STABLE AS $$
+LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
   SELECT nullif(current_setting('lastmile.client_id', true), '')::uuid
 $$;
 
@@ -113,7 +123,11 @@ CREATE TABLE test_plans (
   enabled             boolean NOT NULL DEFAULT true,
   next_run_at         timestamptz NOT NULL DEFAULT now(),
   created_at          timestamptz NOT NULL DEFAULT now(),
-  CHECK (late_after_seconds < timeout_seconds)
+  CHECK (late_after_seconds < timeout_seconds),
+  -- Lets child tables reference (plan, client) together, so a row can never
+  -- point at another client's plan. (Foreign-key checks ignore row-level
+  -- security, so this has to be a constraint.)
+  UNIQUE (id, client_id)
 );
 CREATE INDEX test_plans_client ON test_plans (client_id);
 CREATE INDEX test_plans_due ON test_plans (next_run_at) WHERE enabled;
@@ -121,7 +135,7 @@ CREATE INDEX test_plans_due ON test_plans (next_run_at) WHERE enabled;
 -- test_runs is also the scheduler's work queue.
 CREATE TABLE test_runs (
   id                     uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  plan_id                uuid NOT NULL REFERENCES test_plans (id) ON DELETE CASCADE,
+  plan_id                uuid NOT NULL,
   client_id              uuid NOT NULL REFERENCES clients (id) ON DELETE CASCADE,
   network                text NOT NULL CHECK (network IN ('safaricom', 'airtel', 'telkom')),
   sim_id                 uuid NOT NULL REFERENCES sims (id),
@@ -141,7 +155,8 @@ CREATE TABLE test_runs (
                            'ok', 'client', 'network', 'probe', 'unknown')),
   classification_inputs  jsonb,
   error                  text CHECK (error IS NULL OR length(error) <= 500),
-  created_at             timestamptz NOT NULL DEFAULT now()
+  created_at             timestamptz NOT NULL DEFAULT now(),
+  FOREIGN KEY (plan_id, client_id) REFERENCES test_plans (id, client_id) ON DELETE CASCADE
 );
 CREATE INDEX test_runs_queue ON test_runs (scheduled_at) WHERE status = 'queued';
 CREATE INDEX test_runs_waiting ON test_runs (sim_id, sent_at) WHERE status = 'sent';
@@ -194,7 +209,8 @@ CREATE TABLE hosting_allocations (
   starts_at           timestamptz NOT NULL DEFAULT now(),
   ends_at             timestamptz,
   created_at          timestamptz NOT NULL DEFAULT now(),
-  CHECK (ends_at IS NULL OR ends_at > starts_at)
+  CHECK (ends_at IS NULL OR ends_at > starts_at),
+  UNIQUE (id, client_id)
 );
 -- A SIM is lent to at most one platform at a time.
 CREATE UNIQUE INDEX hosting_one_open ON hosting_allocations (sim_id) WHERE ends_at IS NULL;
@@ -204,7 +220,7 @@ CREATE INDEX hosting_client ON hosting_allocations (client_id);
 CREATE TABLE webhook_deliveries (
   id               uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   client_id        uuid NOT NULL REFERENCES clients (id) ON DELETE CASCADE,
-  allocation_id    uuid REFERENCES hosting_allocations (id) ON DELETE CASCADE,
+  allocation_id    uuid,
   event_type       text NOT NULL CHECK (event_type IN ('incident.opened', 'incident.closed', 'sms.received')),
   idempotency_key  text NOT NULL UNIQUE CHECK (length(idempotency_key) <= 200),
   payload          jsonb,
@@ -214,7 +230,8 @@ CREATE TABLE webhook_deliveries (
   claimed_until    timestamptz,
   last_error       text CHECK (last_error IS NULL OR length(last_error) <= 500),
   created_at       timestamptz NOT NULL DEFAULT now(),
-  delivered_at     timestamptz
+  delivered_at     timestamptz,
+  FOREIGN KEY (allocation_id, client_id) REFERENCES hosting_allocations (id, client_id) ON DELETE CASCADE
 );
 CREATE INDEX webhook_deliveries_due ON webhook_deliveries (next_attempt_at) WHERE status = 'pending';
 CREATE INDEX webhook_deliveries_client ON webhook_deliveries (client_id, created_at DESC);
@@ -224,7 +241,7 @@ CREATE INDEX webhook_deliveries_client ON webhook_deliveries (client_id, created
 CREATE TABLE incidents (
   id                 uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   client_id          uuid REFERENCES clients (id) ON DELETE CASCADE,
-  plan_id            uuid REFERENCES test_plans (id) ON DELETE CASCADE,
+  plan_id            uuid,
   scope              text NOT NULL CHECK (scope IN ('client', 'network', 'probe')),
   network            text CHECK (network IS NULL OR network IN ('safaricom', 'airtel', 'telkom')),
   probe_id           uuid REFERENCES probes (id),
@@ -236,7 +253,8 @@ CREATE TABLE incidents (
   notified_close_at  timestamptz,
   CHECK (scope <> 'client' OR (client_id IS NOT NULL AND plan_id IS NOT NULL)),
   CHECK (scope <> 'probe' OR probe_id IS NOT NULL),
-  CHECK (scope <> 'network' OR network IS NOT NULL)
+  CHECK (scope <> 'network' OR network IS NOT NULL),
+  FOREIGN KEY (plan_id, client_id) REFERENCES test_plans (id, client_id) ON DELETE CASCADE
 );
 -- At most one open incident per subject.
 CREATE UNIQUE INDEX incidents_open_client ON incidents (plan_id, network)
@@ -260,7 +278,7 @@ CREATE TABLE usage_daily (
 -- Kept after raw rows are deleted by the retention job.
 CREATE TABLE run_stats_daily (
   client_id     uuid NOT NULL REFERENCES clients (id) ON DELETE CASCADE,
-  plan_id       uuid NOT NULL REFERENCES test_plans (id) ON DELETE CASCADE,
+  plan_id       uuid NOT NULL,
   network       text NOT NULL,
   day           date NOT NULL,
   total         integer NOT NULL,
@@ -270,7 +288,8 @@ CREATE TABLE run_stats_daily (
   failed        integer NOT NULL,
   p50_delay_ms  bigint,
   p95_delay_ms  bigint,
-  PRIMARY KEY (plan_id, network, day)
+  PRIMARY KEY (plan_id, network, day),
+  FOREIGN KEY (plan_id, client_id) REFERENCES test_plans (id, client_id) ON DELETE CASCADE
 );
 CREATE INDEX run_stats_daily_client ON run_stats_daily (client_id, day);
 
@@ -287,49 +306,105 @@ CREATE TABLE audit_log (
 CREATE INDEX audit_log_client_time ON audit_log (client_id, at DESC);
 
 -- Row-level security ----------------------------------------------------
-
-ALTER TABLE clients ENABLE ROW LEVEL SECURITY;
-ALTER TABLE clients FORCE ROW LEVEL SECURITY;
-CREATE POLICY clients_isolation ON clients
-  USING (lastmile_is_system() OR id = lastmile_client_id())
-  WITH CHECK (lastmile_is_system() OR id = lastmile_client_id());
+--
+-- Every table: the system scope may do anything.
+-- Client scope, per table:
+--   clients              read own row; update own row (control fields guarded)
+--   test_plans           read, create, change and delete own plans
+--   audit_log            append own entries only
+--   everything else with a client_id: read own rows only
+--   probes, sims, messages: nothing
 
 DO $$
 DECLARE t text;
 BEGIN
   FOREACH t IN ARRAY ARRAY[
-    'api_keys', 'test_plans', 'test_runs', 'hosting_allocations',
-    'webhook_deliveries', 'incidents', 'usage_daily', 'run_stats_daily'
+    'clients', 'api_keys', 'test_plans', 'test_runs', 'hosting_allocations',
+    'webhook_deliveries', 'incidents', 'usage_daily', 'run_stats_daily',
+    'probes', 'sims', 'messages'
   ] LOOP
     EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
     EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', t);
-    EXECUTE format(
-      'CREATE POLICY %I ON %I USING (lastmile_is_system() OR client_id = lastmile_client_id()) '
-      'WITH CHECK (lastmile_is_system() OR client_id = lastmile_client_id())',
-      t || '_isolation', t);
+    EXECUTE format('CREATE POLICY %I ON %I USING (lastmile_is_system()) WITH CHECK (lastmile_is_system())',
+      t || '_system', t);
+  END LOOP;
+
+  FOREACH t IN ARRAY ARRAY[
+    'api_keys', 'test_plans', 'test_runs', 'hosting_allocations',
+    'webhook_deliveries', 'incidents', 'usage_daily', 'run_stats_daily'
+  ] LOOP
+    EXECUTE format('CREATE POLICY %I ON %I FOR SELECT USING (client_id = lastmile_client_id())',
+      t || '_client_read', t);
   END LOOP;
 END $$;
 
--- Internal fleet tables are reachable only from system scope.
-DO $$
-DECLARE t text;
-BEGIN
-  FOREACH t IN ARRAY ARRAY['probes', 'sims', 'messages'] LOOP
-    EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
-    EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', t);
-    EXECUTE format(
-      'CREATE POLICY %I ON %I USING (lastmile_is_system()) WITH CHECK (lastmile_is_system())',
-      t || '_system_only', t);
-  END LOOP;
-END $$;
+CREATE POLICY clients_client_read ON clients FOR SELECT USING (id = lastmile_client_id());
+CREATE POLICY clients_client_update ON clients FOR UPDATE
+  USING (id = lastmile_client_id()) WITH CHECK (id = lastmile_client_id());
+
+CREATE POLICY test_plans_client_insert ON test_plans FOR INSERT
+  WITH CHECK (client_id = lastmile_client_id());
+CREATE POLICY test_plans_client_update ON test_plans FOR UPDATE
+  USING (client_id = lastmile_client_id()) WITH CHECK (client_id = lastmile_client_id());
+CREATE POLICY test_plans_client_delete ON test_plans FOR DELETE
+  USING (client_id = lastmile_client_id());
 
 -- The audit log is append-only: anyone may add their own entries, only the
--- system scope may read them, and nobody may change or delete them.
+-- system scope may read them, and nobody may change or delete them. (A
+-- client-scope INSERT ... RETURNING would fail, as it needs read access.)
 ALTER TABLE audit_log ENABLE ROW LEVEL SECURITY;
 ALTER TABLE audit_log FORCE ROW LEVEL SECURITY;
 CREATE POLICY audit_log_read ON audit_log FOR SELECT USING (lastmile_is_system());
 CREATE POLICY audit_log_append ON audit_log FOR INSERT
   WITH CHECK (lastmile_is_system() OR client_id = lastmile_client_id());
+
+-- Guards on what a client scope may change -------------------------------
+
+CREATE FUNCTION lastmile_guard_client_update() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+  -- Same test as lastmile_is_system(), inlined because this function's
+  -- search_path is locked to pg_catalog.
+  IF coalesce(current_setting('lastmile.scope', true), '') = 'system' THEN
+    RETURN NEW;
+  END IF;
+  IF (NEW.id, NEW.name, NEW.plan, NEW.status, NEW.internal, NEW.created_at)
+     IS DISTINCT FROM (OLD.id, OLD.name, OLD.plan, OLD.status, OLD.internal, OLD.created_at) THEN
+    RAISE EXCEPTION 'clients may not change id, name, plan, status or internal'
+      USING ERRCODE = 'insufficient_privilege';
+  END IF;
+  RETURN NEW;
+END $$;
+
+CREATE TRIGGER clients_guard BEFORE UPDATE ON clients
+  FOR EACH ROW EXECUTE FUNCTION lastmile_guard_client_update();
+
+CREATE FUNCTION lastmile_guard_plan_write() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+  -- Same test as lastmile_is_system(), inlined because this function's
+  -- search_path is locked to pg_catalog.
+  IF coalesce(current_setting('lastmile.scope', true), '') = 'system' THEN
+    RETURN NEW;
+  END IF;
+  IF NEW.kind <> 'client' THEN
+    RAISE EXCEPTION 'clients may only create client test plans'
+      USING ERRCODE = 'insufficient_privilege';
+  END IF;
+  IF TG_OP = 'UPDATE' AND (NEW.id, NEW.next_run_at, NEW.created_at)
+     IS DISTINCT FROM (OLD.id, OLD.next_run_at, OLD.created_at) THEN
+    RAISE EXCEPTION 'clients may not change id, next_run_at or created_at'
+      USING ERRCODE = 'insufficient_privilege';
+  END IF;
+  IF TG_OP = 'INSERT' THEN
+    NEW.next_run_at := now();
+    NEW.created_at := now();
+  END IF;
+  RETURN NEW;
+END $$;
+
+CREATE TRIGGER test_plans_guard BEFORE INSERT OR UPDATE ON test_plans
+  FOR EACH ROW EXECUTE FUNCTION lastmile_guard_plan_write();
 
 -- The internal client that owns self-test plans.
 SET LOCAL lastmile.scope = 'system';

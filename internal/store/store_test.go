@@ -10,14 +10,43 @@ import (
 	"github.com/Abdirahman-Maalim/lastmile-platform/migrations"
 )
 
-func TestMigrateIsIdempotent(t *testing.T) {
-	db := storetest.New(t)
-	applied, err := db.Migrate(context.Background(), migrations.FS)
+func TestMigrateIsIdempotentAndChecked(t *testing.T) {
+	s := storetest.NewSchema(t)
+	ctx := context.Background()
+	owner, err := store.OpenOwner(ctx, s.OwnerURL)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(applied) != 0 {
-		t.Fatalf("second run applied %v", applied)
+	defer func() { _ = owner.Close() }()
+	if err := owner.CheckMigrated(ctx, migrations.FS); err == nil {
+		t.Fatal("empty schema reported as migrated")
+	}
+	if _, err := owner.Migrate(ctx, migrations.FS, s.AppRole); err != nil {
+		t.Fatal(err)
+	}
+	applied, err := owner.Migrate(ctx, migrations.FS, s.AppRole)
+	if err != nil || len(applied) != 0 {
+		t.Fatalf("second run applied %v (err %v)", applied, err)
+	}
+	if err := owner.CheckMigrated(ctx, migrations.FS); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRuntimeRefusesOwnerRole(t *testing.T) {
+	s := storetest.NewSchema(t)
+	ctx := context.Background()
+	owner, err := store.OpenOwner(ctx, s.OwnerURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.Migrate(ctx, migrations.FS, s.AppRole); err != nil {
+		t.Fatal(err)
+	}
+	_ = owner.Close()
+	if db, err := store.Open(ctx, s.OwnerURL); err == nil {
+		_ = db.Close()
+		t.Fatal("runtime store accepted the table owner role")
 	}
 }
 

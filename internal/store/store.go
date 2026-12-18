@@ -32,9 +32,47 @@ type DB struct {
 	sql *sql.DB
 }
 
-// Open connects, checks the connection and refuses roles that would bypass
-// row-level security.
+// Open connects as the runtime role. It refuses roles that would weaken
+// row-level security: superusers, BYPASSRLS roles, and roles that own
+// tables (an owner could switch row-level security off).
 func Open(ctx context.Context, url string) (*DB, error) {
+	pool, err := connect(ctx, url)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	var bypass bool
+	var owned int
+	err = pool.QueryRowContext(ctx, `
+		SELECT r.rolsuper OR r.rolbypassrls,
+		       (SELECT count(*) FROM pg_tables WHERE schemaname = current_schema() AND tableowner = current_user)
+		FROM pg_roles r WHERE r.rolname = current_user`).Scan(&bypass, &owned)
+	if err != nil {
+		_ = pool.Close()
+		return nil, fmt.Errorf("check database role: %w", err)
+	}
+	if bypass {
+		_ = pool.Close()
+		return nil, errors.New("refusing to run as a superuser or BYPASSRLS role: row-level security would not apply")
+	}
+	if owned > 0 {
+		_ = pool.Close()
+		return nil, errors.New("refusing to run as a role that owns tables: use the separate runtime role, and the owner role only for migrations")
+	}
+	return &DB{sql: pool}, nil
+}
+
+// OpenOwner connects as the schema owner, for migrations only.
+func OpenOwner(ctx context.Context, url string) (*DB, error) {
+	pool, err := connect(ctx, url)
+	if err != nil {
+		return nil, err
+	}
+	return &DB{sql: pool}, nil
+}
+
+func connect(ctx context.Context, url string) (*sql.DB, error) {
 	pool, err := sql.Open("postgres", url)
 	if err != nil {
 		return nil, err
@@ -42,25 +80,13 @@ func Open(ctx context.Context, url string) (*DB, error) {
 	pool.SetMaxOpenConns(20)
 	pool.SetMaxIdleConns(10)
 	pool.SetConnMaxLifetime(30 * time.Minute)
-
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	if err := pool.PingContext(ctx); err != nil {
 		_ = pool.Close()
 		return nil, fmt.Errorf("connect to database: %w", err)
 	}
-	var bypass bool
-	err = pool.QueryRowContext(ctx,
-		`SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user`).Scan(&bypass)
-	if err != nil {
-		_ = pool.Close()
-		return nil, fmt.Errorf("check database role: %w", err)
-	}
-	if bypass {
-		_ = pool.Close()
-		return nil, errors.New("refusing to run as a superuser or BYPASSRLS role: row-level security would not apply; connect as a normal role")
-	}
-	return &DB{sql: pool}, nil
+	return pool, nil
 }
 
 // Close closes the pool.
