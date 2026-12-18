@@ -51,10 +51,10 @@ func (s *SystemTx) IngestSMS(ctx context.Context, probeID string, offsetMS int64
 		err = s.q.QueryRowContext(ctx, `
 			SELECT id FROM messages
 			WHERE sim_id = $1 AND body_hash = $2 AND sender = $3 AND duplicate_of IS NULL
-			  AND received_phone_at BETWEEN $4::timestamptz - $5::interval AND $4::timestamptz
+			  AND received_phone_at BETWEEN $4::timestamptz - make_interval(secs => $5) AND $4::timestamptz
 			  AND NOT (probe_id = $6 AND event_id = $7)
 			ORDER BY received_phone_at LIMIT 1`,
-			*simID, m.BodyHash, m.Sender, m.ReceivedAt, duplicateWindow.String(), probeID, m.EventID).Scan(&dupOf)
+			*simID, m.BodyHash, m.Sender, m.ReceivedAt, duplicateWindow.Seconds(), probeID, m.EventID).Scan(&dupOf)
 		if err != nil && !errors.Is(mapErr(err), ErrNotFound) {
 			return res, err
 		}

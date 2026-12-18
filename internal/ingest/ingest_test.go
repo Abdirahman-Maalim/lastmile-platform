@@ -194,3 +194,21 @@ func TestBatchLimits(t *testing.T) {
 		t.Fatal("oversized batch accepted")
 	}
 }
+
+func TestRepeatsOutsideWindowAreNotDuplicates(t *testing.T) {
+	f := setup(t, 0)
+	rec, _ := f.post(t, "/v1/probe/events", f.token, map[string]any{"events": []any{
+		smsEvent("evt-win-0001", intp(0), "Your code is 123456", f.now.Add(-11*time.Minute)),
+		smsEvent("evt-win-0002", intp(0), "Your code is 123456", f.now),
+	}})
+	if rec.Code != 200 {
+		t.Fatal(rec.Code)
+	}
+	ctx := context.Background()
+	_ = f.db.System(ctx, func(tx *store.SystemTx) error {
+		if total, dups := countMessages(t, ctx, tx); total != 2 || dups != 0 {
+			t.Errorf("got %d messages, %d duplicates; want 2 and 0", total, dups)
+		}
+		return nil
+	})
+}
