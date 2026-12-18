@@ -1,0 +1,90 @@
+package trigger
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/Abdirahman-Maalim/lastmile-platform/internal/netguard"
+)
+
+func TestValidate(t *testing.T) {
+	prod := netguard.Options{}
+	bad := []HTTPConfig{
+		{URL: "http://example.com"},
+		{URL: "https://example.com", Method: "DELETE"},
+		{URL: "https://example.com", Method: "GET", BodyTemplate: "x"},
+		{URL: "https://example.com", AuthHeader: "Host"},
+		{URL: "https://example.com", AuthHeader: "X-Key\r\nEvil: 1"},
+		{URL: "https://example.com", ContentType: "text/plain\r\nX: y"},
+		{URL: "https://169.254.169.254/"},
+	}
+	for i, c := range bad {
+		if err := c.Validate(prod); err == nil {
+			t.Errorf("case %d should fail: %+v", i, c)
+		}
+	}
+	good := HTTPConfig{URL: "https://api.example.com/otp", AuthHeader: "X-Api-Key"}
+	if err := good.Validate(prod); err != nil {
+		t.Fatal(err)
+	}
+	if good.Method != http.MethodPost || good.ContentType != "application/json" {
+		t.Fatalf("defaults not applied: %+v", good)
+	}
+}
+
+func TestRenderEscapesJSON(t *testing.T) {
+	got := render(`{"phone":"{{phone}}"}`, "application/json", `x","admin":true,"y":"`, "r1")
+	var m map[string]any
+	if err := json.Unmarshal([]byte(got), &m); err != nil {
+		t.Fatalf("rendered body is not valid JSON: %v", err)
+	}
+	if _, injected := m["admin"]; injected || len(m) != 1 {
+		t.Fatalf("value escaped its string: %s", got)
+	}
+}
+
+func TestHTTPTrigger(t *testing.T) {
+	var gotBody, gotKey string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		gotBody, gotKey = string(b), r.Header.Get("X-Api-Key")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"message_id":"gw-123"}`))
+	}))
+	defer srv.Close()
+
+	opts := netguard.Options{AllowPrivate: true}
+	cfg := HTTPConfig{
+		URL:            srv.URL,
+		BodyTemplate:   `{"msisdn":"{{phone}}","ref":"{{run_id}}"}`,
+		AuthHeader:     "X-Api-Key",
+		MessageIDField: "message_id",
+	}
+	if err := cfg.Validate(opts); err != nil {
+		t.Fatal(err)
+	}
+	res, err := HTTP(context.Background(), netguard.NewClient(opts), opts, cfg, "k-1", "+254700000001", "run-9")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.OK() || res.GatewayMessageID != "gw-123" {
+		t.Fatalf("unexpected result %+v", res)
+	}
+	if gotBody != `{"msisdn":"+254700000001","ref":"run-9"}` || gotKey != "k-1" {
+		t.Fatalf("request not as configured: %s %s", gotBody, gotKey)
+	}
+}
+
+func TestHTTPTriggerBlockedInProduction(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer srv.Close()
+	cfg := HTTPConfig{URL: srv.URL, Method: http.MethodPost}
+	_, err := HTTP(context.Background(), netguard.NewClient(netguard.Options{}), netguard.Options{}, cfg, "", "+254700000001", "r")
+	if err == nil {
+		t.Fatal("local target reached with production settings")
+	}
+}
