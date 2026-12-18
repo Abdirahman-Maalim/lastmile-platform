@@ -1,0 +1,13 @@
+# Extends the default rules with this project's own credential formats.
+[extend]
+useDefault = true
+
+[[rules]]
+id = "lastmile-api-key"
+description = "lastmile client API key"
+regex = '''lmk_[a-z2-7]{8}_[a-z2-7]{52}'''
+
+[[rules]]
+id = "lastmile-probe-token"
+description = "lastmile probe token"
+regex = '''lmp_[a-z2-7]{8}_[a-z2-7]{52}'''
