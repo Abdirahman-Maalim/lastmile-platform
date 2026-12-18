@@ -43,9 +43,11 @@ jobs:
           --health-cmd "pg_isready -U postgres"
           --health-interval 5s --health-timeout 5s --health-retries 10
     env:
-      # Tests connect as a normal role, never a superuser, so row-level
-      # security is enforced exactly as in production.
+      # Same two roles as production: an owner that migrates, and a runtime
+      # role that is not a superuser and owns nothing, so row-level security
+      # is enforced exactly as on the server.
       LASTMILE_TEST_DATABASE_URL: postgres://lastmile:lastmile@localhost:5432/lastmile_test?sslmode=disable
+      LASTMILE_TEST_APP_DATABASE_URL: postgres://lastmile_app:lastmile_app@localhost:5432/lastmile_test?sslmode=disable
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -56,12 +58,13 @@ jobs:
           # standard library are picked up. go.mod sets the minimum version.
           go-version: stable
           check-latest: true
-      - name: Create the test role and database
+      - name: Create the test roles and database
         env:
           PGPASSWORD: postgres
         run: |
           psql -h localhost -U postgres -v ON_ERROR_STOP=1 \
             -c "CREATE ROLE lastmile LOGIN PASSWORD 'lastmile' NOSUPERUSER NOBYPASSRLS" \
+            -c "CREATE ROLE lastmile_app LOGIN PASSWORD 'lastmile_app' NOSUPERUSER NOBYPASSRLS" \
             -c "CREATE DATABASE lastmile_test OWNER lastmile"
       - name: Check go.mod and go.sum are tidy
         run: |
@@ -93,10 +96,16 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          check-latest: true
+      # Built from source at a fixed version; the Go checksum database
+      # guarantees the code cannot change under that version.
       - name: gitleaks (full history)
         run: |
-          docker run --rm -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:v8.30.1 \
-            git /repo --config /repo/.gitleaks.toml --redact --verbose --exit-code 1
+          go run github.com/zricethezav/gitleaks/v8@v8.30.1 \
+            git . --config .gitleaks.toml --redact --verbose --exit-code 1
 
   shell:
     name: Probe script (shellcheck)

@@ -18,7 +18,9 @@ import (
 // Config is the full set of runtime settings.
 type Config struct {
 	Env            string // "production" (default) or "development"
-	DatabaseURL    string
+	DatabaseURL    string // runtime role, for serve and admin commands
+	MigrationURL   string // owner role, for migrate only
+	AppRole        string // runtime role name, granted privileges by migrate
 	ListenAddr     string // public API: probes, clients, platforms
 	InternalAddr   string // metrics and readiness; keep off the internet
 	DataKey        []byte // 32-byte master key for field encryption
@@ -99,6 +101,8 @@ func Load() (Config, error) {
 	c := Config{
 		Env:                get("LASTMILE_ENV", "production"),
 		DatabaseURL:        secret("LASTMILE_DATABASE_URL"),
+		MigrationURL:       secret("LASTMILE_MIGRATION_DATABASE_URL"),
+		AppRole:            get("LASTMILE_APP_ROLE", "lastmile_app"),
 		ListenAddr:         get("LASTMILE_LISTEN_ADDR", ":8080"),
 		InternalAddr:       get("LASTMILE_INTERNAL_ADDR", "127.0.0.1:9090"),
 		SchedulerEvery:     duration("LASTMILE_SCHEDULER_EVERY", 5*time.Second),
@@ -120,8 +124,8 @@ func Load() (Config, error) {
 	if c.Env != "production" && c.Env != "development" {
 		errs = append(errs, errors.New("LASTMILE_ENV: must be production or development"))
 	}
-	if c.DatabaseURL == "" {
-		errs = append(errs, errors.New("LASTMILE_DATABASE_URL: required"))
+	if c.ListenAddr == c.InternalAddr {
+		errs = append(errs, errors.New("LASTMILE_INTERNAL_ADDR must differ from LASTMILE_LISTEN_ADDR: metrics must not be public"))
 	}
 
 	if raw := secret("LASTMILE_DATA_KEY"); raw == "" {

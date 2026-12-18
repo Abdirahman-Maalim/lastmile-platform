@@ -57,20 +57,36 @@ func run(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	if args[0] == "migrate" {
+		if cfg.MigrationURL == "" {
+			return fmt.Errorf("LASTMILE_MIGRATION_DATABASE_URL is required for migrate (the owner role)")
+		}
+		owner, err := store.OpenOwner(ctx, cfg.MigrationURL)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = owner.Close() }()
+		applied, err := owner.Migrate(ctx, migrations.FS, cfg.AppRole)
+		if err != nil {
+			return err
+		}
+		log.Info("migrations applied", "count", len(applied), "versions", applied, "runtime_role", cfg.AppRole)
+		return nil
+	}
+
+	if cfg.DatabaseURL == "" {
+		return fmt.Errorf("LASTMILE_DATABASE_URL is required (the runtime role)")
+	}
 	db, err := store.Open(ctx, cfg.DatabaseURL)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = db.Close() }()
+	if err := db.CheckMigrated(ctx, migrations.FS); err != nil {
+		return err
+	}
 
 	switch args[0] {
-	case "migrate":
-		applied, err := db.Migrate(ctx, migrations.FS)
-		if err != nil {
-			return err
-		}
-		log.Info("migrations applied", "count", len(applied), "versions", applied)
-		return nil
 	case "serve":
 		if cfg.Development() {
 			log.Warn("running in development mode: private addresses and plain http are allowed for outbound calls")

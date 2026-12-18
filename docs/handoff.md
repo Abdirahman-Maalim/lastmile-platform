@@ -14,8 +14,8 @@ Build with the newest supported Go release so standard-library security fixes ar
 
 | Command | Purpose |
 |---|---|
-| `lastmile migrate` | Apply pending migrations, then exit. Run before each new version starts. Safe to run twice and safe if two run at once (advisory lock). |
-| `lastmile serve` | Run the API and background workers. Stops gracefully on SIGTERM (up to 15 s). |
+| `lastmile migrate` | Apply pending migrations as the owner role and grant the runtime role its privileges, then exit. Run before each new version starts. Safe to run twice and safe if two run at once (advisory lock, gives up after 60 s). |
+| `lastmile serve` | Run the API and background workers as the runtime role. Refuses to start if a migration is pending. Stops gracefully on SIGTERM (up to 15 s). |
 | `lastmile version` | Print the build version. |
 
 ## Ports
@@ -23,7 +23,7 @@ Build with the newest supported Go release so standard-library security fixes ar
 | Variable | Default | Expose to | Serves |
 |---|---|---|---|
 | `LASTMILE_LISTEN_ADDR` | `:8080` | The internet, through Cloudflare Tunnel only | Probe, client and platform API; `GET /healthz` |
-| `LASTMILE_INTERNAL_ADDR` | `127.0.0.1:9090` | Prometheus and health checks only, never the internet | `GET /metrics`, `GET /readyz` (checks the database), `GET /healthz` |
+| `LASTMILE_INTERNAL_ADDR` | `127.0.0.1:9090` | Prometheus and health checks only, never the internet | `GET /metrics`, `GET /readyz` (checks the database), `GET /healthz`. Must differ from the public address. |
 
 In a container, set `LASTMILE_INTERNAL_ADDR=0.0.0.0:9090` and keep that port on an internal network.
 
@@ -33,7 +33,9 @@ All settings are environment variables. Any secret can instead be read from a fi
 
 | Variable | Required | Default | Notes |
 |---|---|---|---|
-| `LASTMILE_DATABASE_URL` | yes | | Secret. Postgres URL. The role must not be a superuser or have BYPASSRLS; the server refuses to start otherwise. |
+| `LASTMILE_DATABASE_URL` | for `serve` and admin | | Secret. Postgres URL for the **runtime** role. It must not be a superuser, have BYPASSRLS or own any table; the server refuses to start otherwise. |
+| `LASTMILE_MIGRATION_DATABASE_URL` | for `migrate` | | Secret. Postgres URL for the **owner** role. Give it only to the migrate step, never to the running server. |
+| `LASTMILE_APP_ROLE` | no | `lastmile_app` | Name of the runtime role that `migrate` grants privileges to. |
 | `LASTMILE_DATA_KEY` | yes | | Secret. 32 random bytes, base64: `openssl rand -base64 32`. Encrypts phone numbers and client secrets. **Back it up separately from the database: without it, encrypted fields cannot be read.** |
 | `LASTMILE_ENV` | no | `production` | `development` allows outbound calls to private addresses and plain http. Never use it on the server. |
 | `LASTMILE_TRUSTED_PROXIES` | no | none | Comma-separated CIDRs of your own proxies (for example the cloudflared container's network). Only requests from these may set `CF-Connecting-IP`; without it, rate limits see the proxy's address. |
@@ -51,14 +53,17 @@ All settings are environment variables. Any secret can instead be read from a fi
 
 ## Database
 
-Postgres 14 or newer (16 recommended). Create two things once, as the Postgres superuser:
+Postgres 14 or newer (16 recommended). Two roles, created once as the Postgres superuser:
 
 ```sql
-CREATE ROLE lastmile LOGIN PASSWORD '<strong password>' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE;
-CREATE DATABASE lastmile OWNER lastmile;
+-- Owns the schema; used only by `lastmile migrate`.
+CREATE ROLE lastmile_owner LOGIN PASSWORD '<strong password 1>' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE;
+-- Used by `lastmile serve` and admin commands; owns nothing.
+CREATE ROLE lastmile_app LOGIN PASSWORD '<strong password 2>' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE;
+CREATE DATABASE lastmile OWNER lastmile_owner;
 ```
 
-The app owns its schema and runs its own migrations. Row-level security is forced on every client table, so the owner role is still subject to it.
+The runtime role gets only row access (select, insert, update, delete) to the tables, read-only access to the migration history and append-only access to the audit log. It cannot change the schema or switch row-level security off, and row-level security is forced on every table.
 
 For point-in-time recovery, archive WAL continuously (for example WAL-G or pgBackRest to Cloudflare R2) and take a nightly base backup. Probes buffer events and resend them with the same IDs, so data between the last archived WAL segment and an outage is recovered from the phones without duplicates.
 

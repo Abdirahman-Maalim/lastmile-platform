@@ -15,6 +15,7 @@ Please do not open a public issue for security problems. Email abdirahmanmaalimk
 ## Rules for contributors
 
 - Never commit secrets. CI runs gitleaks on the full history.
-- Never connect the app to Postgres as a superuser or a role with BYPASSRLS; the server refuses to start if you do.
+- Never connect the server to Postgres as a superuser, a BYPASSRLS role or the schema owner; it refuses to start if you do.
+- Build SQL only with parameters (`$1`, `$2`). Never put request data into SQL text: row-level security does not protect against injection.
 - Every query that touches client data goes through `store.ForClient`.
 - Error messages returned to callers must not include internal details.

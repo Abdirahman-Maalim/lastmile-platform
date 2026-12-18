@@ -140,7 +140,13 @@ func (a *App) Run(ctx context.Context, public http.Handler) error {
 	for _, s := range servers {
 		_ = s.Shutdown(shutdownCtx)
 	}
-	wg.Wait()
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-shutdownCtx.Done():
+		a.Log.Error("workers did not stop in time; exiting anyway")
+	}
 	return runErr
 }
 
