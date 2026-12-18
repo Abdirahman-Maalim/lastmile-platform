@@ -113,7 +113,7 @@ All run inside `lastmile serve`. Each step uses short transactions with `SKIP LO
 |---|---|---|
 | `schedule` | `LASTMILE_SCHEDULER_EVERY` | Turns due plans into queued runs on healthy SIMs. If no healthy SIM is available, that slot is skipped (counted in `lastmile_schedule_no_sim_total`). |
 | `trigger` | `LASTMILE_SCHEDULER_EVERY` | Calls client endpoints (through the SSRF guard), retries runs left by a crash, fails self-tests no phone picked up within 2 minutes. |
-| `match` | `LASTMILE_MATCHER_EVERY` | Pairs runs with received SMS, deletes matched bodies, marks runs missing when their window closes. |
+| `match` | `LASTMILE_MATCHER_EVERY` | Pairs runs with received SMS, deletes matched bodies, marks runs missing 2 minutes after their window closes (time for a phone that was briefly offline to upload). |
 | `classify` | `LASTMILE_MATCHER_EVERY` | Decides client, network, probe or unknown; opens incidents after 3 client failures in a row and closes them after 2 successes. |
 | `probe_health` | 30 s | Opens a probe incident when a phone has been quiet for 2 minutes, closes it when it returns, updates phone metrics. |
 
@@ -124,6 +124,8 @@ Turn self-tests on with `lastmile admin selftest enable --networks safaricom,air
 ## Known limits
 
 - Phones report receive times to the second, so delays are measured to about one second.
+- Each client test has its SIM to itself while it waits, so one client's SMS can never be counted for another's test. With few SIMs per network, tests that find every SIM busy are skipped (`lastmile_schedule_no_sim_total`); add SIMs as clients grow.
+- When a client endpoint gives no answer at all, the run is classified `unknown`, because the cause could be our own network. Watch `lastmile_classifications_total{class="unknown"}`.
 - Identical text from the same sender on the same SIM within 10 minutes counts as one delivery made twice. Client test messages must differ each time (a fresh OTP, or the `{{run_id}}` placeholder in the text).
 
 - Clock correction uses the phone's clock offset at upload time. A message buffered while offline across a change of the phone's clock gets the new offset. Phones use network time, so this is rare.

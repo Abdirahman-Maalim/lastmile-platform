@@ -25,6 +25,7 @@ import (
 	"math/big"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Abdirahman-Maalim/lastmile-platform/internal/classify"
@@ -49,6 +50,11 @@ type Settings struct {
 	// Allowed difference between our clocks when matching (a message may
 	// appear to arrive slightly before it was sent).
 	MatchSkew time.Duration
+	// Extra time after a window closes before a run counts as missing, for
+	// phones that received the SMS in time but upload it a little later.
+	ExpiryGrace time.Duration
+	// Client endpoints called at once.
+	TriggerConcurrency int
 	// Window before a run in which self-tests count as evidence.
 	EvidenceWindow time.Duration
 	// Consecutive client-classified failures that open an incident, and
@@ -67,6 +73,10 @@ func (s *Settings) defaults() {
 	set(&s.TriggerClaim, time.Minute)
 	set(&s.ProbePickup, 2*time.Minute)
 	set(&s.MatchSkew, 5*time.Second)
+	set(&s.ExpiryGrace, 2*time.Minute)
+	if s.TriggerConcurrency <= 0 {
+		s.TriggerConcurrency = 8
+	}
 	set(&s.EvidenceWindow, 15*time.Minute)
 	if s.MaxTriggerTries <= 0 {
 		s.MaxTriggerTries = 3
@@ -159,7 +169,10 @@ func (e *Engine) Schedule(ctx context.Context) error {
 			spread := min(time.Duration(p.IntervalSeconds)*time.Second/4, 30*time.Second)
 			queued := 0
 			for _, network := range p.Networks {
-				target, err := tx.PickSIM(ctx, network, healthySince, "", false)
+				// Client tests get a SIM to themselves; self-tests can share,
+				// as they are matched on our own sender and a unique token.
+				target, err := tx.PickSIM(ctx, store.SIMPick{Network: network, HealthySince: healthySince,
+					Exclusive: p.Kind == "client"})
 				if err != nil {
 					return err
 				}
@@ -170,7 +183,8 @@ func (e *Engine) Schedule(ctx context.Context) error {
 				run := store.NewRun{PlanID: p.ID, ClientID: p.ClientID, Network: network, SIMID: target,
 					ScheduledAt: now.Add(jitter(spread))}
 				if p.TriggerKind == "probe_sms" {
-					from, err := tx.PickSIM(ctx, network, healthySince, target, true)
+					from, err := tx.PickSIM(ctx, store.SIMPick{Network: network, HealthySince: healthySince,
+						ExcludeSIM: target, PreferOther: true})
 					if err != nil {
 						return err
 					}
@@ -200,47 +214,74 @@ func (e *Engine) Schedule(ctx context.Context) error {
 // Trigger starts queued runs. Client endpoints are called outside any
 // database transaction, so a slow endpoint never holds locks.
 func (e *Engine) Trigger(ctx context.Context) error {
+	// Claim only what the pool can finish well inside the claim: two rounds
+	// of calls, each at most callTimeout, so a run is never retried while
+	// its first call is still going.
+	limit := 2 * e.Settings.TriggerConcurrency
 	var tasks []store.TriggerTask
 	err := e.DB.System(ctx, func(tx *store.SystemTx) error {
 		if _, err := tx.RecoverStuckRuns(ctx, e.Now(), e.Settings.MaxTriggerTries, e.Settings.ProbePickup); err != nil {
 			return err
 		}
 		var err error
-		tasks, err = tx.ClaimTriggerTasks(ctx, e.Now(), e.Settings.TriggerClaim, e.Settings.Batch)
+		tasks, err = tx.ClaimTriggerTasks(ctx, e.Now(), e.Settings.TriggerClaim, limit)
 		return err
 	})
 	if err != nil {
 		return err
 	}
-	for _, t := range tasks {
-		e.fire(ctx, t)
+	work := make(chan store.TriggerTask)
+	var wg sync.WaitGroup
+	for i := 0; i < min(e.Settings.TriggerConcurrency, len(tasks)); i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for t := range work {
+				e.fire(ctx, t)
+			}
+		}()
 	}
+	for _, t := range tasks {
+		work <- t
+	}
+	close(work)
+	wg.Wait()
 	return nil
 }
 
+// callTimeout bounds one call to a client endpoint.
+const callTimeout = 20 * time.Second
+
 func (e *Engine) fire(ctx context.Context, t store.TriggerTask) {
+	// Results are recorded even during shutdown, so runs are not left
+	// claimed. A run whose call was cut short by shutdown, or that hit an
+	// internal error, is left for the recovery step instead of being blamed
+	// on anyone.
+	rec := context.WithoutCancel(ctx)
 	record := func(fn func(tx *store.SystemTx) error) {
-		if err := e.DB.System(ctx, fn); err != nil && !errors.Is(err, store.ErrNotFound) {
-			e.Log.ErrorContext(ctx, "recording trigger result failed", "run", t.RunID, "err", err)
+		err := e.DB.System(rec, fn)
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			e.Log.WarnContext(rec, "trigger result arrived after the run was taken back; result dropped", "run", t.RunID)
+		case err != nil:
+			e.Log.ErrorContext(rec, "recording trigger result failed", "run", t.RunID, "err", err)
 		}
 	}
 	if t.TriggerKind == "manual" {
 		// Someone else sends the SMS; the window starts now.
-		record(func(tx *store.SystemTx) error { return tx.MarkSent(ctx, t.RunID, e.Now(), "", 0) })
+		record(func(tx *store.SystemTx) error { return tx.MarkSent(rec, t.RunID, e.Now(), "", 0) })
 		return
 	}
 
 	phone, err := e.Keys.Decrypt(t.TargetMSISDNEnc, store.PurposeMSISDN)
 	if err != nil {
-		record(func(tx *store.SystemTx) error {
-			return tx.MarkTriggerFailed(ctx, t.RunID, 0, "internal: cannot read test number")
-		})
+		e.Log.ErrorContext(ctx, "cannot decrypt test number", "run", t.RunID)
 		return
 	}
 	var cfg trigger.HTTPConfig
 	if err := json.Unmarshal(t.TriggerConfig, &cfg); err != nil {
 		record(func(tx *store.SystemTx) error {
-			return tx.MarkTriggerFailed(ctx, t.RunID, 0, "trigger configuration is invalid")
+			return tx.MarkTriggerFailed(rec, t.RunID, store.TriggerErrConfig, 0, "trigger configuration is invalid")
 		})
 		return
 	}
@@ -248,32 +289,35 @@ func (e *Engine) fire(ctx context.Context, t store.TriggerTask) {
 	if len(t.TriggerSecretEnc) > 0 {
 		b, err := e.Keys.Decrypt(t.TriggerSecretEnc, store.PurposeTriggerSecret)
 		if err != nil {
-			record(func(tx *store.SystemTx) error {
-				return tx.MarkTriggerFailed(ctx, t.RunID, 0, "internal: cannot read trigger secret")
-			})
+			e.Log.ErrorContext(ctx, "cannot decrypt trigger secret", "run", t.RunID)
 			return
 		}
 		secret = string(b)
 	}
 
-	callCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	callCtx, cancel := context.WithTimeout(ctx, callTimeout)
 	defer cancel()
 	sentAt := e.Now()
 	res, err := trigger.HTTP(callCtx, e.HTTP, e.Guard, cfg, secret, string(phone), t.RunID)
 	switch {
+	case err != nil && ctx.Err() != nil:
+		return // shutting down; the recovery step retries this run
+	case err != nil && (errors.Is(err, netguard.ErrBlockedAddress) || errors.Is(err, netguard.ErrBadURL)):
+		record(func(tx *store.SystemTx) error {
+			return tx.MarkTriggerFailed(rec, t.RunID, store.TriggerErrConfig, 0, "client endpoint address is not allowed")
+		})
 	case err != nil:
-		msg := "could not reach the client endpoint"
-		if errors.Is(err, netguard.ErrBlockedAddress) || errors.Is(err, netguard.ErrBadURL) {
-			msg = "client endpoint address is not allowed"
-		}
-		record(func(tx *store.SystemTx) error { return tx.MarkTriggerFailed(ctx, t.RunID, 0, msg) })
+		record(func(tx *store.SystemTx) error {
+			return tx.MarkTriggerFailed(rec, t.RunID, store.TriggerErrTransport, 0, "client endpoint gave no answer")
+		})
 	case !res.OK():
 		record(func(tx *store.SystemTx) error {
-			return tx.MarkTriggerFailed(ctx, t.RunID, res.Status, fmt.Sprintf("client endpoint returned HTTP %d", res.Status))
+			return tx.MarkTriggerFailed(rec, t.RunID, store.TriggerErrHTTP, res.Status,
+				fmt.Sprintf("client endpoint returned HTTP %d", res.Status))
 		})
 	default:
 		record(func(tx *store.SystemTx) error {
-			return tx.MarkSent(ctx, t.RunID, sentAt, res.GatewayMessageID, res.Status)
+			return tx.MarkSent(rec, t.RunID, sentAt, res.GatewayMessageID, res.Status)
 		})
 	}
 }
@@ -289,17 +333,21 @@ func (e *Engine) Match(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+		fleet, err := tx.FleetNumberHashes(ctx)
+		if err != nil {
+			return err
+		}
 		for _, w := range waiting {
-			if err := e.matchOne(ctx, tx, w); err != nil {
+			if err := e.matchOne(ctx, tx, w, fleet); err != nil {
 				return err
 			}
 		}
-		_, err = tx.ExpireRuns(ctx, now)
+		_, err = tx.ExpireRuns(ctx, now, e.Settings.ExpiryGrace)
 		return err
 	})
 }
 
-func (e *Engine) matchOne(ctx context.Context, tx *store.SystemTx, w store.WaitingRun) error {
+func (e *Engine) matchOne(ctx context.Context, tx *store.SystemTx, w store.WaitingRun, fleet map[string]bool) error {
 	from := w.SentAt.Add(-e.Settings.MatchSkew)
 	to := w.SentAt.Add(time.Duration(w.TimeoutSeconds) * time.Second)
 	cands, err := tx.LockCandidates(ctx, w.SIMID, from, to)
@@ -324,6 +372,11 @@ func (e *Engine) matchOne(ctx context.Context, tx *store.SystemTx, w store.Waiti
 			re, _ = sms.CompilePattern("")
 		}
 		accept = func(c store.Candidate) bool {
+			// Never count an SMS from one of our own phones (a self-test)
+			// as a client's message.
+			if fleet[string(e.Keys.LookupHash(c.Sender))] || strings.HasPrefix(c.Body, selfTestPrefix) {
+				return false
+			}
 			return sms.SenderMatches(w.SenderPattern, c.Sender) && sms.FindCode(re, c.Body) != ""
 		}
 	}
@@ -358,9 +411,11 @@ func SelfTestToken(runID string) string {
 	return "LM" + runID[:8]
 }
 
+const selfTestPrefix = "lastmile check "
+
 // SelfTestBody is the text of a self-test SMS.
 func SelfTestBody(runID string) string {
-	return "lastmile check " + SelfTestToken(runID)
+	return selfTestPrefix + SelfTestToken(runID)
 }
 
 // Step 4 and 5: classify and incidents ---------------------------------------
@@ -377,7 +432,11 @@ func (e *Engine) Classify(ctx context.Context) error {
 				return err
 			}
 		}
-		return nil
+		n, err := tx.CloseStaleIncidents(ctx, e.Now())
+		if n > 0 {
+			e.incidents.Add(float64(n), "any", "closed_stale")
+		}
+		return err
 	})
 }
 
@@ -403,16 +462,20 @@ func (e *Engine) classifyOne(ctx context.Context, tx *store.SystemTx, r store.Fi
 	if r.Status == store.RunFailed {
 		windowEnd = start
 	}
-	// The receiving phone is healthy if it is active and was heard from
-	// near the end of the run's window (or later).
-	healthy := r.ProbeActive && r.ProbeLastSeenAt != nil &&
-		!r.ProbeLastSeenAt.Before(windowEnd.Add(-e.Settings.ProbeHealthyWithin))
+	// A phone is healthy if it is active and was heard from near the end of
+	// the run's window (or later). For a self-test both phones must be.
+	seenSince := windowEnd.Add(-e.Settings.ProbeHealthyWithin)
+	healthy := r.ProbeActive && r.ProbeLastSeenAt != nil && !r.ProbeLastSeenAt.Before(seenSince)
+	if r.HasFromProbe {
+		healthy = healthy && r.FromProbeActive && r.FromProbeLastSeenAt != nil && !r.FromProbeLastSeenAt.Before(seenSince)
+	}
 
 	in := classify.Inputs{
-		Outcome:       outcomeOf(r.Status),
-		SelfTest:      r.Kind == "self",
-		ProbeHealthy:  healthy,
-		TriggerStatus: r.TriggerStatus,
+		Outcome:            outcomeOf(r.Status),
+		SelfTest:           r.Kind == "self",
+		ProbeHealthy:       healthy,
+		TriggerStatus:      r.TriggerStatus,
+		TriggerUnreachable: r.TriggerErrorKind == store.TriggerErrTransport,
 	}
 	if !in.SelfTest && in.Outcome != classify.Delivered && in.Outcome != classify.TriggerFailed {
 		total, failed, err := tx.SelfTestStats(ctx, r.Network, start.Add(-e.Settings.EvidenceWindow), windowEnd)
@@ -452,9 +515,20 @@ func allEqual(xs []string, v string, n int) bool {
 
 // updateClientIncident opens an incident after OpenAfter client failures in
 // a row on a plan and network, and closes it after CloseAfter successes.
+// recentSince is how far back results may count towards an incident:
+// about the time n+1 runs of the plan take. A run cannot start more often
+// than the plan's interval, nor (since a client test has its SIM to itself)
+// before the previous run's window and grace have passed, so the spacing
+// per run is the longer of the two, plus a minute of slack.
+func (e *Engine) recentSince(r store.FinishedRun, n int) time.Time {
+	perRun := max(time.Duration(r.IntervalSeconds)*time.Second,
+		time.Duration(r.TimeoutSeconds)*time.Second+e.Settings.ExpiryGrace) + time.Minute
+	return e.Now().Add(-time.Duration(n+1) * perRun)
+}
+
 func (e *Engine) updateClientIncident(ctx context.Context, tx *store.SystemTx, r store.FinishedRun, d classify.Decision) error {
 	n := max(e.Settings.OpenAfter, e.Settings.CloseAfter)
-	recent, err := tx.RecentClasses(ctx, r.PlanID, r.Network, n)
+	recent, err := tx.RecentClasses(ctx, r.PlanID, r.Network, n, e.recentSince(r, n))
 	if err != nil {
 		return err
 	}
@@ -485,7 +559,7 @@ func (e *Engine) updateClientIncident(ctx context.Context, tx *store.SystemTx, r
 // updateNetworkIncident does the same for our own self-tests per network.
 func (e *Engine) updateNetworkIncident(ctx context.Context, tx *store.SystemTx, r store.FinishedRun, d classify.Decision) error {
 	n := max(e.Settings.OpenAfter, e.Settings.CloseAfter)
-	recent, err := tx.RecentClasses(ctx, r.PlanID, r.Network, n)
+	recent, err := tx.RecentClasses(ctx, r.PlanID, r.Network, n, e.recentSince(r, n))
 	if err != nil {
 		return err
 	}
@@ -524,21 +598,30 @@ func (e *Engine) ProbeHealth(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		e.probeBatt.Reset()
-		e.probeSig.Reset()
-		e.probeSeen.Reset()
+		e.probeSeen.Replace(func(set func(float64, ...string)) {
+			for _, p := range probes {
+				if p.LastSeenAt != nil {
+					set(now.Sub(*p.LastSeenAt).Seconds(), p.Name)
+				}
+			}
+		})
+		e.probeBatt.Replace(func(set func(float64, ...string)) {
+			for _, p := range probes {
+				if p.BatteryPct != nil {
+					set(float64(*p.BatteryPct), p.Name)
+				}
+			}
+		})
+		e.probeSig.Replace(func(set func(float64, ...string)) {
+			for _, p := range probes {
+				if p.SignalDBM != nil {
+					set(float64(*p.SignalDBM), p.Name)
+				}
+			}
+		})
 		up := 0
 		for _, p := range probes {
 			fresh := p.LastSeenAt != nil && now.Sub(*p.LastSeenAt) <= e.Settings.ProbeHealthyWithin
-			if p.LastSeenAt != nil {
-				e.probeSeen.Set(now.Sub(*p.LastSeenAt).Seconds(), p.Name)
-			}
-			if p.BatteryPct != nil {
-				e.probeBatt.Set(float64(*p.BatteryPct), p.Name)
-			}
-			if p.SignalDBM != nil {
-				e.probeSig.Set(float64(*p.SignalDBM), p.Name)
-			}
 			if fresh {
 				up++
 				closed, err := tx.CloseProbeIncident(ctx, p.ProbeID, now)

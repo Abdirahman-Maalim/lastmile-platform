@@ -102,12 +102,26 @@ func (s *SystemTx) ClaimDuePlans(ctx context.Context, now time.Time, currentTerm
 	return out, rows.Err()
 }
 
-// PickSIM chooses a healthy SIM on a network: active, on an active probe that
-// sent a heartbeat since healthySince, and lent to nobody. excludeSIM keeps
-// the sender and receiver of a self-test apart. When preferOther is set, a
-// SIM on a network other than network is preferred (self-tests cross
-// networks). It returns "" when no SIM is available.
-func (s *SystemTx) PickSIM(ctx context.Context, network string, healthySince time.Time, excludeSIM string, preferOther bool) (string, error) {
+// SIMPick says what kind of SIM to choose.
+type SIMPick struct {
+	Network      string
+	HealthySince time.Time
+	// ExcludeSIM keeps the sender and receiver of a self-test apart.
+	ExcludeSIM string
+	// PreferOther prefers a SIM on a network other than Network (the
+	// sending side of a self-test, so self-tests cross networks).
+	PreferOther bool
+	// Exclusive skips SIMs that already wait for a client test. Every
+	// client test then has its SIM to itself, so one client's message can
+	// never be counted for another client's test.
+	Exclusive bool
+}
+
+// PickSIM chooses a healthy shared SIM: active, on an active probe that sent
+// a heartbeat since HealthySince, and lent to nobody. It returns "" when no
+// SIM is available.
+func (s *SystemTx) PickSIM(ctx context.Context, pick SIMPick) (string, error) {
+	network, healthySince, excludeSIM, preferOther := pick.Network, pick.HealthySince, pick.ExcludeSIM, pick.PreferOther
 	var id string
 	var excl any
 	if excludeSIM != "" {
@@ -115,13 +129,16 @@ func (s *SystemTx) PickSIM(ctx context.Context, network string, healthySince tim
 	}
 	err := s.q.QueryRowContext(ctx, `
 		SELECT s.id FROM sims s JOIN probes pr ON pr.id = s.probe_id
-		WHERE s.active AND s.role IN ('shared', 'dedicated')
+		WHERE s.active AND s.role = 'shared'
 		  AND pr.status = 'active' AND pr.last_heartbeat_at >= $2
 		  AND ($3::uuid IS NULL OR s.id <> $3::uuid)
 		  AND ($4 OR s.network = $1)
 		  AND NOT EXISTS (SELECT 1 FROM hosting_allocations h WHERE h.sim_id = s.id AND h.ends_at IS NULL)
+		  AND (NOT $5 OR NOT EXISTS (
+		    SELECT 1 FROM test_runs r JOIN test_plans p ON p.id = r.plan_id
+		    WHERE r.sim_id = s.id AND r.status IN ('queued', 'sending', 'sent') AND p.kind = 'client'))
 		ORDER BY CASE WHEN $4 THEN (s.network = $1)::int ELSE 0 END, random()
-		LIMIT 1`, network, healthySince, excl, preferOther).Scan(&id)
+		LIMIT 1`, network, healthySince, excl, preferOther, pick.Exclusive).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
@@ -221,8 +238,15 @@ func (s *SystemTx) MarkSent(ctx context.Context, runID string, sentAt time.Time,
 	return mustAffect(res, err)
 }
 
+// Trigger error kinds.
+const (
+	TriggerErrHTTP      = "http"      // the endpoint answered with an error status
+	TriggerErrConfig    = "config"    // the endpoint address or settings are not allowed or invalid
+	TriggerErrTransport = "transport" // no answer at all; could be our own network
+)
+
 // MarkTriggerFailed records that a run could not be started.
-func (s *SystemTx) MarkTriggerFailed(ctx context.Context, runID string, triggerStatus int, msg string) error {
+func (s *SystemTx) MarkTriggerFailed(ctx context.Context, runID, kind string, triggerStatus int, msg string) error {
 	var status any
 	if triggerStatus != 0 {
 		status = triggerStatus
@@ -231,8 +255,9 @@ func (s *SystemTx) MarkTriggerFailed(ctx context.Context, runID string, triggerS
 		msg = msg[:500]
 	}
 	res, err := s.q.ExecContext(ctx, `
-		UPDATE test_runs SET status = 'failed', trigger_status = $2, error = $3, claimed_until = NULL
-		WHERE id = $1 AND status IN ('queued', 'sending')`, runID, status, msg)
+		UPDATE test_runs SET status = 'failed', trigger_status = $2, error = $3, trigger_error_kind = $4,
+		  claimed_until = NULL
+		WHERE id = $1 AND status IN ('queued', 'sending')`, runID, status, msg, nullString(kind))
 	return mustAffect(res, err)
 }
 

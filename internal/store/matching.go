@@ -63,6 +63,8 @@ func (s *SystemTx) LockCandidates(ctx context.Context, simID string, from, to ti
 		SELECT id, sender, coalesce(body, ''), received_phone_at + clock_offset_ms * interval '1 millisecond'
 		FROM messages
 		WHERE sim_id = $1 AND matched_run_id IS NULL AND duplicate_of IS NULL AND body IS NOT NULL
+		  -- a plain range first, so the index on (sim_id, received_phone_at) is used
+		  AND received_phone_at BETWEEN $2::timestamptz - interval '1 day' AND $3::timestamptz + interval '1 day'
 		  AND received_phone_at + clock_offset_ms * interval '1 millisecond' BETWEEN $2 AND $3
 		ORDER BY 4
 		FOR UPDATE SKIP LOCKED`, simID, from, to)
@@ -96,13 +98,17 @@ func (s *SystemTx) MatchRun(ctx context.Context, runID, messageID, status string
 	return mustAffect(res, err)
 }
 
-// ExpireRuns marks sent runs whose window has closed as missing.
-func (s *SystemTx) ExpireRuns(ctx context.Context, now time.Time) (int, error) {
+// ExpireRuns marks sent runs as missing once their window has closed and a
+// grace period has passed. The grace covers phones that received the SMS in
+// time but upload it a little later (polling, a short loss of data).
+func (s *SystemTx) ExpireRuns(ctx context.Context, now time.Time, grace time.Duration) (int, error) {
 	res, err := s.q.ExecContext(ctx, `
-		UPDATE test_runs r SET status = 'missing'
-		FROM test_plans p
-		WHERE p.id = r.plan_id AND r.status = 'sent'
-		  AND r.sent_at + make_interval(secs => p.timeout_seconds) < $1`, now)
+		WITH x AS (
+		  SELECT r.id FROM test_runs r JOIN test_plans p ON p.id = r.plan_id
+		  WHERE r.status = 'sent'
+		    AND r.sent_at + make_interval(secs => p.timeout_seconds + $2) < $1
+		  FOR UPDATE OF r SKIP LOCKED)
+		UPDATE test_runs r SET status = 'missing' FROM x WHERE r.id = x.id`, now, grace.Seconds())
 	if err != nil {
 		return 0, err
 	}
@@ -114,32 +120,43 @@ func (s *SystemTx) ExpireRuns(ctx context.Context, now time.Time) (int, error) {
 
 // FinishedRun is a run that has an outcome but no classification yet.
 type FinishedRun struct {
-	RunID           string
-	PlanID          string
-	ClientID        string
-	Kind            string
-	Network         string
-	Status          string
-	TriggerStatus   int
-	SentAt          *time.Time
-	ScheduledAt     time.Time
-	TimeoutSeconds  int
-	ProbeID         string
-	ProbeActive     bool
-	ProbeLastSeenAt *time.Time
+	RunID            string
+	PlanID           string
+	ClientID         string
+	Kind             string
+	Network          string
+	Status           string
+	TriggerStatus    int
+	TriggerErrorKind string
+	SentAt           *time.Time
+	ScheduledAt      time.Time
+	TimeoutSeconds   int
+	IntervalSeconds  int
+	ProbeID          string
+	ProbeActive      bool
+	ProbeLastSeenAt  *time.Time
+	// The sending phone, for self-tests.
+	HasFromProbe        bool
+	FromProbeActive     bool
+	FromProbeLastSeenAt *time.Time
 }
 
 // LockUnclassifiedRuns locks finished runs that still need a classification.
 func (s *SystemTx) LockUnclassifiedRuns(ctx context.Context, limit int) ([]FinishedRun, error) {
 	rows, err := s.q.QueryContext(ctx, `
 		SELECT r.id, r.plan_id, r.client_id, p.kind, r.network, r.status, coalesce(r.trigger_status, 0),
-		       r.sent_at, r.scheduled_at, p.timeout_seconds, pr.id, pr.status = 'active', pr.last_heartbeat_at
+		       coalesce(r.trigger_error_kind, ''), r.sent_at, r.scheduled_at, p.timeout_seconds, p.interval_seconds,
+		       pr.id, pr.status = 'active', pr.last_heartbeat_at,
+		       fpr.id IS NOT NULL, coalesce(fpr.status = 'active', false), fpr.last_heartbeat_at
 		FROM test_runs r
 		JOIN test_plans p ON p.id = r.plan_id
 		JOIN sims s ON s.id = r.sim_id
 		JOIN probes pr ON pr.id = s.probe_id
+		LEFT JOIN sims fs ON fs.id = r.from_sim_id
+		LEFT JOIN probes fpr ON fpr.id = fs.probe_id
 		WHERE r.classification IS NULL AND r.status IN ('delivered', 'late', 'missing', 'failed')
-		ORDER BY r.created_at
+		-- Self-tests first: client results in the same batch use them as evidence.
+		ORDER BY (p.kind = 'self') DESC, r.created_at
 		LIMIT $1
 		FOR UPDATE OF r SKIP LOCKED`, limit)
 	if err != nil {
@@ -150,7 +167,9 @@ func (s *SystemTx) LockUnclassifiedRuns(ctx context.Context, limit int) ([]Finis
 	for rows.Next() {
 		var f FinishedRun
 		if err := rows.Scan(&f.RunID, &f.PlanID, &f.ClientID, &f.Kind, &f.Network, &f.Status, &f.TriggerStatus,
-			&f.SentAt, &f.ScheduledAt, &f.TimeoutSeconds, &f.ProbeID, &f.ProbeActive, &f.ProbeLastSeenAt); err != nil {
+			&f.TriggerErrorKind, &f.SentAt, &f.ScheduledAt, &f.TimeoutSeconds, &f.IntervalSeconds,
+			&f.ProbeID, &f.ProbeActive, &f.ProbeLastSeenAt,
+			&f.HasFromProbe, &f.FromProbeActive, &f.FromProbeLastSeenAt); err != nil {
 			return nil, err
 		}
 		out = append(out, f)
@@ -159,16 +178,16 @@ func (s *SystemTx) LockUnclassifiedRuns(ctx context.Context, limit int) ([]Finis
 }
 
 // SelfTestStats counts our own self-tests to a network that finished in a
-// window, and how many of them failed. Self-tests blamed on our own phones
-// are left out: they say nothing about the network.
+// window, and how many of them failed. Only self-tests already judged ok or
+// network count: ones blamed on our own phones, or not yet judged, say
+// nothing about the network.
 func (s *SystemTx) SelfTestStats(ctx context.Context, network string, from, to time.Time) (total, failed int, err error) {
 	err = s.q.QueryRowContext(ctx, `
 		SELECT count(*), count(*) FILTER (WHERE r.status IN ('late', 'missing'))
 		FROM test_runs r JOIN test_plans p ON p.id = r.plan_id
 		WHERE p.kind = 'self' AND r.network = $1
-		  AND r.status IN ('delivered', 'late', 'missing')
-		  AND coalesce(r.classification, '') <> 'probe'
-		  AND coalesce(r.sent_at, r.scheduled_at) BETWEEN $2 AND $3`, network, from, to).Scan(&total, &failed)
+		  AND r.classification IN ('ok', 'network')
+		  AND r.sent_at BETWEEN $2 AND $3`, network, from, to).Scan(&total, &failed)
 	return total, failed, err
 }
 
@@ -184,14 +203,16 @@ func (s *SystemTx) SetClassification(ctx context.Context, runID, class string, i
 }
 
 // RecentClasses returns the classifications of the latest n classified runs
-// of a plan on a network, newest first. Runs blamed on our own phones and
-// runs without enough evidence are skipped: they decide nothing.
-func (s *SystemTx) RecentClasses(ctx context.Context, planID, network string, n int) ([]string, error) {
+// of a plan on a network created since a time, newest first. Runs blamed on
+// our own phones and runs without enough evidence are skipped: they decide
+// nothing. The time limit stops old results counting towards a new incident.
+func (s *SystemTx) RecentClasses(ctx context.Context, planID, network string, n int, since time.Time) ([]string, error) {
 	rows, err := s.q.QueryContext(ctx, `
 		SELECT classification FROM test_runs
 		WHERE plan_id = $1 AND network = $2 AND classification IN ('ok', 'client', 'network')
-		ORDER BY coalesce(sent_at, scheduled_at) DESC
-		LIMIT $3`, planID, network, n)
+		  AND scheduled_at >= $4
+		ORDER BY scheduled_at DESC
+		LIMIT $3`, planID, network, n, since)
 	if err != nil {
 		return nil, err
 	}
@@ -203,6 +224,25 @@ func (s *SystemTx) RecentClasses(ctx context.Context, planID, network string, n 
 			return nil, err
 		}
 		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// FleetNumberHashes returns the lookup hashes of every number we have ever
+// used, so client tests never count an SMS sent by one of our own phones.
+func (s *SystemTx) FleetNumberHashes(ctx context.Context) (map[string]bool, error) {
+	rows, err := s.q.QueryContext(ctx, `SELECT msisdn_hash FROM sims`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := map[string]bool{}
+	for rows.Next() {
+		var h []byte
+		if err := rows.Scan(&h); err != nil {
+			return nil, err
+		}
+		out[string(h)] = true
 	}
 	return out, rows.Err()
 }

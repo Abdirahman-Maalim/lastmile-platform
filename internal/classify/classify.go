@@ -41,6 +41,9 @@ type Inputs struct {
 	// TriggerStatus is the HTTP status from the client's endpoint (0 when
 	// the trigger was not an HTTP call).
 	TriggerStatus int `json:"trigger_status,omitempty"`
+	// TriggerUnreachable is true when the endpoint gave no answer at all.
+	// That can be our own network, so it is never blamed on the client.
+	TriggerUnreachable bool `json:"trigger_unreachable,omitempty"`
 	// Self-tests on the same network during the run's window.
 	SelfTestsTotal  int `json:"self_tests_total"`
 	SelfTestsFailed int `json:"self_tests_failed"`
@@ -82,7 +85,10 @@ func (r Rules) Decide(in Inputs) Decision {
 		if in.TriggerStatus != 0 {
 			return d(Client, fmt.Sprintf("client endpoint returned HTTP %d", in.TriggerStatus))
 		}
-		return d(Client, "client endpoint could not be reached")
+		if in.TriggerUnreachable {
+			return d(Unknown, "client endpoint gave no answer; this can be our own network, so it is not counted against the client")
+		}
+		return d(Client, "client endpoint address or settings are not valid")
 	case in.SelfTest:
 		return d(Network, "our own self-test was "+string(in.Outcome))
 	case in.SelfTestsTotal < r.MinSelfTests:

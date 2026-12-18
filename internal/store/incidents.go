@@ -100,6 +100,41 @@ func (s *SystemTx) CloseProbeIncident(ctx context.Context, probeID string, now t
 	return affected(res, err)
 }
 
+// CloseStaleIncidents closes incidents whose subject went away: the plan
+// was disabled or no longer tests that network, nothing has been tested on
+// it for six intervals (at least an hour), or the probe was revoked. It
+// returns how many were closed.
+func (s *SystemTx) CloseStaleIncidents(ctx context.Context, now time.Time) (int, error) {
+	var total int64
+	for _, q := range []string{`
+		UPDATE incidents i SET ended_at = $1
+		FROM test_plans p
+		WHERE i.scope = 'client' AND i.ended_at IS NULL AND p.id = i.plan_id
+		  AND (NOT p.enabled OR NOT (i.network = ANY (p.networks)) OR NOT EXISTS (
+		    SELECT 1 FROM test_runs r WHERE r.plan_id = p.id AND r.network = i.network
+		      AND r.scheduled_at > $1::timestamptz - make_interval(secs => greatest(p.interval_seconds * 6, 3600))))`, `
+		UPDATE incidents i SET ended_at = $1
+		WHERE i.scope = 'network' AND i.ended_at IS NULL AND NOT EXISTS (
+		  SELECT 1 FROM test_runs r JOIN test_plans p ON p.id = r.plan_id
+		  WHERE p.kind = 'self' AND p.enabled AND r.network = i.network
+		    AND r.scheduled_at > $1::timestamptz - make_interval(secs => greatest(p.interval_seconds * 6, 3600)))`, `
+		UPDATE incidents i SET ended_at = $1
+		FROM probes pr
+		WHERE i.scope = 'probe' AND i.ended_at IS NULL AND pr.id = i.probe_id AND pr.status <> 'active'`,
+	} {
+		res, err := s.q.ExecContext(ctx, q, now)
+		if err != nil {
+			return 0, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return 0, err
+		}
+		total += n
+	}
+	return int(total), nil
+}
+
 // ProbeHealth is a probe's latest heartbeat.
 type ProbeHealth struct {
 	ProbeID    string

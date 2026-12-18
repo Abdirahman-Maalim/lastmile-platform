@@ -50,7 +50,7 @@ type world struct {
 
 	mu        sync.Mutex
 	now       time.Time
-	mode      string // endpoint behaviour: deliver, silent, error, late
+	mode      string // endpoint behaviour: deliver, silent, error, late, static, hang
 	endpoint  *httptest.Server
 	triggered int
 }
@@ -94,6 +94,12 @@ func newWorld(t *testing.T) *world {
 		w.triggered++
 		w.mu.Unlock()
 		switch mode {
+		case "hang":
+			// No answer at all, as when our own network is down.
+			hj, _ := rw.(http.Hijacker)
+			conn, _, _ := hj.Hijack()
+			_ = conn.Close()
+			return
 		case "error":
 			rw.WriteHeader(http.StatusServiceUnavailable)
 			return
@@ -129,26 +135,32 @@ func newWorld(t *testing.T) *world {
 		t.Fatal(err)
 	}
 
+	w.plan = w.addPlan(w.client, w.endpoint.URL, "BANKX")
+	return w
+}
+
+// addPlan gives a client a Safaricom plan calling url, accepting senders
+// that match senderPattern (empty: any sender).
+func (w *world) addPlan(clientID, url, senderPattern string) string {
+	w.t.Helper()
 	cfg, _ := json.Marshal(map[string]string{
-		"url": w.endpoint.URL, "method": "POST", "content_type": "application/json",
+		"url": url, "method": "POST", "content_type": "application/json",
 		"body_template":    `{"msisdn":"{{phone}}","ref":"{{run_id}}"}`,
 		"message_id_field": "message_id",
 	})
-	err = db.ForClient(w.ctx, w.client, func(tx *store.ClientTx) error {
+	var id string
+	w.must(w.db.ForClient(w.ctx, clientID, func(tx *store.ClientTx) error {
 		if err := tx.AcceptTerms(w.ctx, terms.Version, "test"); err != nil {
 			return err
 		}
 		p, err := tx.CreatePlan(w.ctx, terms.Version, store.PlanInput{
-			Name: "login OTP", TriggerKind: "http", TriggerConfig: cfg, SenderPattern: "BANKX",
+			Name: "login OTP", TriggerKind: "http", TriggerConfig: cfg, SenderPattern: senderPattern,
 			Networks: []string{"safaricom"}, IntervalSeconds: 60, LateAfterSeconds: 30, TimeoutSeconds: 120, Enabled: true,
 		})
-		w.plan = p.ID
+		id = p.ID
 		return err
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return w
+	}))
+	return id
 }
 
 func (w *world) post(ph *phone, method, path string, body any) map[string]any {
@@ -236,7 +248,7 @@ func (w *world) cycle(deliverSelfTests bool, healthy ...string) {
 	w.phonesDoSelfTests(deliverSelfTests)
 	w.must(w.eng.Match(w.ctx))
 	w.must(w.eng.Classify(w.ctx))
-	w.advance(130 * time.Second) // past every window
+	w.advance(260 * time.Second) // past every window and the expiry grace
 	w.heartbeats(healthy...)
 	w.must(w.eng.Match(w.ctx))
 	w.must(w.eng.Classify(w.ctx))
@@ -489,5 +501,131 @@ func TestRepeatedTextIsNotANewDelivery(t *testing.T) {
 			t.Logf("%s %s", r.Status, r.Classification)
 		}
 		t.Fatal("want the first static message delivered and the repeat not counted")
+	}
+}
+
+// Two clients waiting on the only Safaricom SIM: the second must not get
+// it, so client Y's silent endpoint can never be "delivered" by Bank X's SMS.
+func TestClientTestsNeverShareASIM(t *testing.T) {
+	w := newWorld(t)
+	var y string
+	w.must(w.db.System(w.ctx, func(tx *store.SystemTx) error {
+		c, err := tx.CreateClient(w.ctx, "Client Y", "pilot", "")
+		y = c.ID
+		return err
+	}))
+	silent := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {}))
+	defer silent.Close()
+	w.addPlan(y, silent.URL, "") // any sender
+	for i := 0; i < 3; i++ {
+		w.cycle(true, "safaricom", "airtel")
+	}
+	if n := w.raw.Count(`SELECT count(*) FROM test_runs WHERE client_id = $1 AND status IN ('delivered', 'late')`, y); n != 0 {
+		t.Fatalf("client Y counted %d deliveries from another client's messages", n)
+	}
+	if n := w.raw.Count(`SELECT count(*) FROM test_runs r JOIN messages m ON m.id = r.message_id WHERE r.client_id = $1`, y); n != 0 {
+		t.Fatal("a message was matched across clients")
+	}
+}
+
+// A client plan that accepts any sender must never count our own
+// self-test SMS as its delivery.
+func TestSelfTestSMSNeverCountsForAClient(t *testing.T) {
+	w := newWorld(t)
+	w.enableSelfTests()
+	w.setMode("silent")
+	w.must(w.db.ForClient(w.ctx, w.client, func(tx *store.ClientTx) error {
+		p, err := tx.GetPlan(w.ctx, w.plan)
+		if err != nil {
+			return err
+		}
+		_, err = tx.UpdatePlan(w.ctx, terms.Version, p.ID, store.PlanInput{
+			Name: p.Name, TriggerKind: p.TriggerKind, TriggerConfig: p.TriggerConfig, SenderPattern: "",
+			Networks: p.Networks, IntervalSeconds: 60, LateAfterSeconds: 30, TimeoutSeconds: 120, Enabled: true,
+		})
+		return err
+	}))
+	for i := 0; i < 4; i++ {
+		w.cycle(true, "safaricom", "airtel")
+	}
+	for _, r := range w.clientRuns() {
+		if r.Status == store.RunDelivered || r.Status == store.RunLate {
+			t.Fatalf("client run counted a self-test SMS: %+v", r)
+		}
+	}
+}
+
+// An SMS received inside the window but uploaded just after it closed (the
+// phone was briefly offline) still counts.
+func TestLateUploadWithinGraceCounts(t *testing.T) {
+	w := newWorld(t)
+	w.setMode("silent")
+	w.advance(61 * time.Second)
+	w.heartbeats("safaricom", "airtel")
+	w.must(w.eng.Schedule(w.ctx))
+	w.advance(31 * time.Second)
+	w.must(w.eng.Trigger(w.ctx))
+	receivedAt := w.clock().Add(100 * time.Second) // inside the 120 s window
+	w.advance(125 * time.Second)                   // window closed; phone was offline
+	w.heartbeats("safaricom", "airtel")
+	w.must(w.eng.Match(w.ctx)) // must not expire yet
+	w.receive(w.phones["safaricom"], "BANKX", "Your login code is "+otp(), receivedAt)
+	w.must(w.eng.Match(w.ctx))
+	w.must(w.eng.Classify(w.ctx))
+	// Late, not missing. (Without self-tests there is no evidence to blame
+	// anyone for the lateness, so it is classified unknown.)
+	if r := w.clientRuns()[0]; r.Status != store.RunLate {
+		t.Fatalf("got %s, want late (received in the window, uploaded after it)", r.Status)
+	}
+}
+
+// No answer at all from the endpoint may be our own network: never the
+// client's fault, never an incident.
+func TestNoAnswerIsNotBlamedOnTheClient(t *testing.T) {
+	w := newWorld(t)
+	w.enableSelfTests()
+	w.setMode("hang")
+	for i := 0; i < 4; i++ {
+		w.cycle(true, "safaricom", "airtel")
+	}
+	for _, r := range w.clientRuns() {
+		if r.Classification != "unknown" {
+			t.Fatalf("no-answer run classified %q, want unknown", r.Classification)
+		}
+	}
+	for _, i := range w.openIncidents() {
+		if i.Scope == "client" {
+			t.Fatal("client incident opened because the endpoint did not answer")
+		}
+	}
+}
+
+// An open incident closes when its plan is disabled.
+func TestIncidentClosesWhenPlanIsDisabled(t *testing.T) {
+	w := newWorld(t)
+	w.enableSelfTests()
+	w.setMode("silent")
+	for i := 0; i < 4; i++ {
+		w.cycle(true, "safaricom", "airtel")
+	}
+	if len(w.openIncidents()) != 1 {
+		t.Fatalf("setup: want one open incident, got %d", len(w.openIncidents()))
+	}
+	w.must(w.db.ForClient(w.ctx, w.client, func(tx *store.ClientTx) error {
+		p, err := tx.GetPlan(w.ctx, w.plan)
+		if err != nil {
+			return err
+		}
+		_, err = tx.UpdatePlan(w.ctx, terms.Version, p.ID, store.PlanInput{
+			Name: p.Name, TriggerKind: p.TriggerKind, TriggerConfig: p.TriggerConfig, SenderPattern: p.SenderPattern,
+			Networks: p.Networks, IntervalSeconds: 60, LateAfterSeconds: 30, TimeoutSeconds: 120, Enabled: false,
+		})
+		return err
+	}))
+	w.must(w.eng.Classify(w.ctx))
+	for _, i := range w.openIncidents() {
+		if i.Scope == "client" {
+			t.Fatal("incident stayed open after its plan was disabled")
+		}
 	}
 }
