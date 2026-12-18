@@ -49,32 +49,91 @@ func New(db *store.DB, log *slog.Logger, reg *metrics.Registry, s Settings) *Job
 		removed: reg.NewCounter("lastmile_retention_removed_total", "Records removed or cleared by retention.", "kind")}
 }
 
-// Run summarises recent days and removes expired data, in one transaction.
+// batchSize is how many rows one deletion transaction touches.
+const batchSize = 5000
+
+// Run summarises results and removes expired data.
+//
+// Summaries: the last six days are re-summarised on every run, plus any
+// older days missed while the job was not running (tracked in the
+// database), so every day is summarised while all its raw rows exist.
+//
+// Deletion: raw rows go in whole Nairobi days only, and only for days older
+// than RawDays (at least a week), so a summary is never computed from a
+// partly deleted day. Deletes run in small batches, each its own
+// transaction.
 func (j *Job) Run(ctx context.Context) error {
 	now := j.Now()
-	// Raw data is deleted in whole days, and only days long finished: the
-	// summaries of the last week are recomputed on every run, so a day is
-	// summarised many times while complete and never after its rows start
-	// being deleted (RawDays is at least 7).
 	rawBefore := startOfDay(now.AddDate(0, 0, -j.Settings.RawDays))
-	return j.DB.System(ctx, func(tx *store.SystemTx) error {
-		if _, err := tx.AggregateRunStats(ctx, startOfDay(now.AddDate(0, 0, -summaryDays)), now); err != nil {
+	recent := startOfDay(now.AddDate(0, 0, -summaryDays))
+
+	err := j.DB.System(ctx, func(tx *store.SystemTx) error {
+		from := recent
+		if saved, ok, err := tx.SummaryStart(ctx); err != nil {
+			return err
+		} else if ok {
+			from = minTime(from, saved)
+		} else if oldest, ok, err := tx.OldestRun(ctx); err != nil {
+			return err
+		} else if ok {
+			from = minTime(from, startOfDay(oldest)) // first run: summarise everything
+		}
+		// Days before rawBefore may already be partly deleted: never redo them.
+		if from.Before(rawBefore) {
+			from = rawBefore
+		}
+		if _, err := tx.AggregateRunStats(ctx, from, now); err != nil {
 			return err
 		}
-		r, err := tx.Purge(ctx, now.Add(-j.Settings.BodyTTL), rawBefore, now.Add(-j.Settings.OutboxTTL))
-		if err != nil {
-			return err
-		}
-		j.removed.Add(float64(r.BodiesCleared), "message_text")
-		j.removed.Add(float64(r.Messages), "messages")
-		j.removed.Add(float64(r.Runs), "runs")
-		j.removed.Add(float64(r.Deliveries), "webhook_deliveries")
-		j.removed.Add(float64(r.Emails), "emails")
-		if r.Runs+r.Messages+r.BodiesCleared > 0 {
-			j.Log.InfoContext(ctx, "retention", "message_text_cleared", r.BodiesCleared, "messages", r.Messages, "runs", r.Runs)
-		}
-		return nil
+		return tx.SetSummaryStart(ctx, recent)
 	})
+	if err != nil {
+		return err
+	}
+
+	steps := []struct {
+		kind string
+		fn   func(*store.SystemTx) (int, error)
+	}{
+		{"message_text", func(tx *store.SystemTx) (int, error) {
+			return tx.ClearOldBodies(ctx, now.Add(-j.Settings.BodyTTL), batchSize)
+		}},
+		{"runs", func(tx *store.SystemTx) (int, error) { return tx.DeleteOldRuns(ctx, rawBefore, batchSize) }},
+		{"messages", func(tx *store.SystemTx) (int, error) { return tx.DeleteOldMessages(ctx, rawBefore, batchSize) }},
+		{"outbox", func(tx *store.SystemTx) (int, error) {
+			return tx.DeleteOldOutbox(ctx, now.Add(-j.Settings.OutboxTTL), batchSize)
+		}},
+	}
+	for _, st := range steps {
+		total := 0
+		for {
+			var n int
+			err := j.DB.System(ctx, func(tx *store.SystemTx) error {
+				var err error
+				n, err = st.fn(tx)
+				return err
+			})
+			if err != nil {
+				return err
+			}
+			total += n
+			if n < batchSize || ctx.Err() != nil {
+				break
+			}
+		}
+		j.removed.Add(float64(total), st.kind)
+		if total > 0 {
+			j.Log.InfoContext(ctx, "retention", "kind", st.kind, "count", total)
+		}
+	}
+	return nil
+}
+
+func minTime(a, b time.Time) time.Time {
+	if b.Before(a) {
+		return b
+	}
+	return a
 }
 
 // summaryDays is how many recent days are re-summarised on every run.

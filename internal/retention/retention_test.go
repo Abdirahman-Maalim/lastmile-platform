@@ -137,7 +137,7 @@ func TestRetentionSummarisesThenDeletes(t *testing.T) {
 	if err := r.HTML(&html); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"Bank X", "4 tests", "delivered on time 75.0%", "missing 25.0%", "typical delay 4.0 s"} {
+	for _, want := range []string{"Bank X", "4 tests", "delivered on time 75.0%", "missing 25.0%", "median daily delay 4.0 s"} {
 		if !strings.Contains(text.String(), want) {
 			t.Errorf("text report lacks %q:\n%s", want, text.String())
 		}
@@ -156,5 +156,111 @@ func TestReportEscapesHTML(t *testing.T) {
 	}
 	if strings.Contains(b.String(), "<script>alert") {
 		t.Fatal("client name not escaped")
+	}
+}
+
+func (f *fixture) job(now time.Time) *retention.Job {
+	j := retention.New(f.db, slog.New(slog.NewTextHandler(io.Discard, nil)), metrics.New(), retention.Settings{RawDays: 90})
+	j.Now = func() time.Time { return now }
+	return j
+}
+
+func (f *fixture) summaryTotal(t *testing.T, day time.Time) int {
+	t.Helper()
+	return f.raw.Count(`SELECT coalesce(sum(total), 0)::int FROM run_stats_daily WHERE plan_id = $1 AND day = $2::date`,
+		f.plan, day.In(time.FixedZone("EAT", 3*3600)).Format("2006-01-02"))
+}
+
+// Days missed while the job was down are summarised when it comes back, and
+// existing data is summarised on the very first run.
+func TestRetentionCatchesUpAfterAnOutage(t *testing.T) {
+	f := setup(t)
+	t0 := time.Date(2026, 10, 1, 9, 0, 0, 0, time.UTC)
+	f.run(t, t0.AddDate(0, 0, -20), "delivered", "ok", 1000) // existed before the first run
+	if err := f.job(t0).Run(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if f.summaryTotal(t, t0.AddDate(0, 0, -20)) != 1 {
+		t.Fatal("existing data not summarised on the first run")
+	}
+	f.run(t, t0.AddDate(0, 0, 1), "delivered", "ok", 1000)
+	f.run(t, t0.AddDate(0, 0, 1).Add(time.Hour), "missing", "client", 0)
+	// The job is down for 10 days.
+	if err := f.job(t0.AddDate(0, 0, 11)).Run(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.summaryTotal(t, t0.AddDate(0, 0, 1)); got != 2 {
+		t.Fatalf("day missed during the outage summarised as %d, want 2", got)
+	}
+}
+
+// A summary row disappears when its runs no longer count (all reclassified
+// as our phone's fault).
+func TestStaleSummaryRowsAreRemoved(t *testing.T) {
+	f := setup(t)
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	f.run(t, now.Add(-time.Hour), "missing", "client", 0)
+	if err := f.job(now).Run(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if f.summaryTotal(t, now) != 1 {
+		t.Fatal("setup: no summary")
+	}
+	f.raw.Exec(`UPDATE test_runs SET classification = 'probe'`)
+	if err := f.job(now.Add(time.Hour)).Run(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if f.raw.Count(`SELECT count(*) FROM run_stats_daily`) != 0 {
+		t.Fatal("stale summary row kept")
+	}
+}
+
+// Building a report never changes the stored summaries.
+func TestReportDoesNotWriteSummaries(t *testing.T) {
+	f := setup(t)
+	now := time.Date(2026, 12, 18, 23, 10, 0, 0, time.FixedZone("EAT", 3*3600))
+	for i := 0; i < 6; i++ {
+		f.run(t, now.AddDate(0, 0, -6).Add(-20*time.Hour+time.Duration(i)*time.Hour), "delivered", "ok", 1000)
+	}
+	if err := f.job(now).Run(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	before := f.raw.Count(`SELECT coalesce(sum(total), 0)::int FROM run_stats_daily`)
+	if _, err := report.Build(f.ctx, f.db, f.client, now.Format("2006-01"), now.Add(20*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if after := f.raw.Count(`SELECT coalesce(sum(total), 0)::int FROM run_stats_daily`); after != before {
+		t.Fatalf("report changed summaries: %d -> %d", before, after)
+	}
+}
+
+// Two plans with the same name stay separate in the report.
+func TestReportKeepsSameNamedPlansApart(t *testing.T) {
+	f := setup(t)
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	var second string
+	err := f.db.ForClient(f.ctx, f.client, func(tx *store.ClientTx) error {
+		p, err := tx.CreatePlan(f.ctx, "v", store.PlanInput{Name: "Login OTP", TriggerKind: "manual", Networks: []string{"safaricom"},
+			IntervalSeconds: 300, LateAfterSeconds: 30, TimeoutSeconds: 300, Enabled: true})
+		second = p.ID
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.run(t, now.Add(-time.Hour), "delivered", "ok", 1000)
+	first := f.plan
+	f.plan = second
+	f.run(t, now.Add(-time.Hour), "missing", "client", 0)
+	f.plan = first
+	if err := f.job(now).Run(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	r, err := report.Build(f.ctx, f.db, f.client, "2026-12", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Rows) != 2 {
+		t.Fatalf("got %d rows, want 2 (same name, different plans)", len(r.Rows))
 	}
 }

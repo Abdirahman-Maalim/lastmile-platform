@@ -26,7 +26,7 @@ What to do when something goes wrong. Commands run on the server, for example `d
 ## A client's tests are failing (client incident)
 
 1. The client has already been alerted by email or webhook.
-2. Look at the runs: `GET /v1/runs` with their key is not available to you; instead check `classification_detail` in the database or ask for their runs view. The detail shows our self-tests succeeding while their message did not arrive, or their endpoint's HTTP status.
+2. Look at the evidence: the `classification_inputs` column of their recent `test_runs` (system scope; the API shows it to clients as `classification_detail`). It shows our self-tests succeeding while their message did not arrive, or their endpoint's HTTP status.
 3. If their endpoint is returning errors, that is theirs to fix. If messages are missing while self-tests pass, their SMS route or provider is the likely cause.
 
 ## Many runs classified `unknown`
@@ -36,7 +36,7 @@ What to do when something goes wrong. Commands run on the server, for example `d
 
 ## Webhooks failing
 
-`lastmile_webhook_deliveries_total{result="failed"}` rising. The client can see their recent deliveries and errors at `GET /v1/webhook-deliveries`. Deliveries are retried for about 5 hours, then dropped. Tell the client their endpoint is down.
+`lastmile_webhook_deliveries_total{result="failed"}` rising. The client can see their recent deliveries and errors at `GET /v1/webhook-deliveries`. Deliveries are retried for about 3 hours, then dropped. Tell the client their endpoint is down.
 
 ## Email not arriving
 

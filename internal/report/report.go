@@ -30,7 +30,7 @@ type Row struct {
 	Plan, Network                    string
 	Tests                            int
 	Delivered, Late, Missing, Failed int
-	MedianDailyP50MS                 *int64 // the median of the days' median delays
+	MedianDailyP50MS                 *int64 // the median of the days' median delays (arrived messages only)
 	WorstDailyP95MS                  *int64 // the slowest day's 95th percentile
 }
 
@@ -68,7 +68,7 @@ func Build(ctx context.Context, db *store.DB, clientID, month string, now time.T
 		return Report{}, fmt.Errorf("month must look like 2026-12")
 	}
 	end := start.AddDate(0, 1, 0)
-	rep := Report{Month: start.Format("January 2006"), GeneratedAt: now}
+	rep := Report{Month: start.Format("January 2006"), GeneratedAt: now.In(loc)}
 
 	err = db.System(ctx, func(tx *store.SystemTx) error {
 		c, err := tx.GetClient(ctx, clientID)
@@ -76,11 +76,9 @@ func Build(ctx context.Context, db *store.DB, clientID, month string, now time.T
 			return err
 		}
 		rep.ClientName = c.Name
-		// Bring the last few days up to date (the same window the retention
-		// job keeps current), so a report run mid-month is complete.
-		if _, err := tx.AggregateRunStats(ctx, now.AddDate(0, 0, -6), now); err != nil {
-			return err
-		}
+		// Read-only: summaries are written by the retention job alone, so a
+		// report can never disturb them. They are at most one retention
+		// interval behind.
 		days, err := tx.ClientStats(ctx, clientID, start, end.AddDate(0, 0, -1))
 		if err != nil {
 			return err
@@ -120,12 +118,13 @@ func inLoc(t *time.Time, loc *time.Location) *time.Time {
 
 // summarise folds daily rows into one row per plan and network.
 func summarise(days []store.DayStats) []Row {
+	// Grouped by plan ID: plan names need not be unique.
 	type key struct{ plan, network string }
 	rows := map[key]*Row{}
 	p50s := map[key][]int64{}
 	var order []key
 	for _, d := range days {
-		k := key{d.PlanName, d.Network}
+		k := key{d.PlanID, d.Network}
 		r, ok := rows[k]
 		if !ok {
 			r = &Row{Plan: d.PlanName, Network: d.Network}
@@ -177,7 +176,7 @@ func (r Report) Text(w io.Writer) error {
 		fmt.Fprintf(&b, "%s on %s: %d tests\n", row.Plan, row.Network, row.Tests)
 		fmt.Fprintf(&b, "  delivered on time %s, late %s, missing %s, failed to send %s\n",
 			row.Rate(row.Delivered), row.Rate(row.Late), row.Rate(row.Missing), row.Rate(row.Failed))
-		fmt.Fprintf(&b, "  typical delay %s, slowest day's 95th percentile %s\n",
+		fmt.Fprintf(&b, "  median daily delay %s, slowest day's 95th percentile %s (messages that arrived)\n",
 			seconds(row.MedianDailyP50MS), seconds(row.WorstDailyP95MS))
 	}
 	fmt.Fprintf(&b, "\nIncidents: %d\n", len(r.Incidents))
@@ -204,14 +203,14 @@ td.num{text-align:right;font-variant-numeric:tabular-nums}.note{color:#555;font-
 <h1>SMS delivery report</h1>
 <p class="meta">{{.ClientName}} &middot; {{.Month}} &middot; generated {{.GeneratedAt.Format "2 Jan 2006 15:04 MST"}}</p>
 <h2>Delivery by plan and network</h2>
-{{if .Rows}}<table><thead><tr><th>Plan</th><th>Network</th><th>Tests</th><th>On time</th><th>Late</th><th>Missing</th><th>Failed to send</th><th>Typical delay</th><th>Slowest day p95</th></tr></thead><tbody>
+{{if .Rows}}<table><thead><tr><th>Plan</th><th>Network</th><th>Tests</th><th>On time</th><th>Late</th><th>Missing</th><th>Failed to send</th><th>Median daily delay</th><th>Slowest day p95</th></tr></thead><tbody>
 {{range .Rows}}<tr><td>{{.Plan}}</td><td>{{.Network}}</td><td class="num">{{.Tests}}</td><td class="num">{{.Rate .Delivered}}</td><td class="num">{{.Rate .Late}}</td><td class="num">{{.Rate .Missing}}</td><td class="num">{{.Rate .Failed}}</td><td class="num">{{seconds .MedianDailyP50MS}}</td><td class="num">{{seconds .WorstDailyP95MS}}</td></tr>
 {{end}}</tbody></table>{{else}}<p>No tests in this month.</p>{{end}}
 <h2>Incidents ({{len .Incidents}})</h2>
 {{if .Incidents}}<table><thead><tr><th>Started</th><th>Plan</th><th>Network</th><th>Duration</th><th>Cause</th></tr></thead><tbody>
 {{range .Incidents}}<tr><td>{{.Started.Format "2 Jan 15:04"}}</td><td>{{.Plan}}</td><td>{{.Network}}</td><td>{{.Duration}}</td><td>{{.Cause}}</td></tr>
 {{end}}</tbody></table>{{else}}<p>No incidents in this month.</p>{{end}}
-<p class="note">Measured from real phones on each network. Tests spoiled by a fault in our own phones are not counted. Times are East Africa Time.</p>
+<p class="note">Measured from real phones on each network. Delays are for messages that arrived: the median daily delay is the middle of the days' median delays, and the slowest day p95 is the highest daily 95th percentile. Tests spoiled by a fault in our own phones are not counted. Times are East Africa Time.</p>
 </body></html>
 `))
 
