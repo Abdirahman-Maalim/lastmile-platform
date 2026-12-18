@@ -17,3 +17,4 @@ probe/termux/config.env
 .idea/
 .vscode/
 .DS_Store
+deploy/secrets/
