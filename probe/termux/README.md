@@ -18,11 +18,11 @@ In Termux:
 
 ```sh
 pkg update && pkg upgrade
-pkg install termux-api curl jq openssl-tool coreutils
+pkg install termux-api curl jq openssl-tool coreutils procps
 termux-setup-storage   # not strictly needed, but avoids permission prompts later
 ```
 
-When asked, allow Termux:API to read SMS (Android settings → Apps → Termux:API → Permissions → SMS).
+When asked, allow Termux:API to read and send SMS (Android settings → Apps → Termux:API → Permissions → SMS). Sending is used for self-tests, where our phones text each other; put the SIMs on an SMS bundle.
 
 ## 3. Phone settings
 
