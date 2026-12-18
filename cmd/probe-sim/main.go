@@ -38,6 +38,9 @@ func run() error {
 	count := flag.Int("count", 1, "number of SMS to send")
 	delay := flag.Duration("delay", 0, "simulated delivery delay added to received_at")
 	flag.Parse()
+	if *count < 1 || *count > 100 {
+		return errors.New("-count must be 1 to 100")
+	}
 
 	token := os.Getenv("LASTMILE_PROBE_TOKEN")
 	if token == "" {
@@ -96,6 +99,11 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("events: %d accepted, %d rejected\n", len(out["accepted"].([]any)), len(out["rejected"].([]any)))
+	accepted, _ := out["accepted"].([]any)
+	rejected, _ := out["rejected"].([]any)
+	fmt.Printf("events: %d accepted, %d rejected\n", len(accepted), len(rejected))
+	for _, r := range rejected {
+		fmt.Printf("  rejected: %v\n", r)
+	}
 	return nil
 }

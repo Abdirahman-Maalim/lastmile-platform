@@ -100,7 +100,7 @@ func run(args []string) error {
 		if err != nil {
 			return err
 		}
-		probes := ingest.New(db, a.Keys, log, a.Metrics, a.IPs, cfg.ProbeRatePerMinute)
+		probes := ingest.New(db, a.Keys, log, a.Metrics, a.IPs, cfg.ProbeRatePerMinute, cfg.ProbeEventsPerMin)
 		log.Info("starting", "version", app.Version, "env", cfg.Env)
 		return a.Run(ctx, a.PublicHandler(func(mux *http.ServeMux) {
 			probes.Routes(mux)

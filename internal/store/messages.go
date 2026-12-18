@@ -44,14 +44,16 @@ func (s *SystemTx) IngestSMS(ctx context.Context, probeID string, offsetMS int64
 	res.SIMID = simID
 	res.Attributed = simID != nil
 
-	// An earlier identical message on the same SIM marks this one as a
-	// duplicate delivery.
+	// An identical message on the same SIM within the window, before or after
+	// this one, marks this one as a duplicate delivery. The window is
+	// symmetric so the result does not depend on upload order.
 	var dupOf *string
 	if simID != nil {
 		err = s.q.QueryRowContext(ctx, `
 			SELECT id FROM messages
 			WHERE sim_id = $1 AND body_hash = $2 AND sender = $3 AND duplicate_of IS NULL
-			  AND received_phone_at BETWEEN $4::timestamptz - make_interval(secs => $5) AND $4::timestamptz
+			  AND received_phone_at BETWEEN $4::timestamptz - make_interval(secs => $5)
+			                          AND $4::timestamptz + make_interval(secs => $5)
 			  AND NOT (probe_id = $6 AND event_id = $7)
 			ORDER BY received_phone_at LIMIT 1`,
 			*simID, m.BodyHash, m.Sender, m.ReceivedAt, duplicateWindow.Seconds(), probeID, m.EventID).Scan(&dupOf)
@@ -95,4 +97,23 @@ func (s *SystemTx) CountMessages(ctx context.Context) (total, duplicates int, er
 	err = s.q.QueryRowContext(ctx,
 		`SELECT count(*), count(*) FILTER (WHERE duplicate_of IS NOT NULL) FROM messages`).Scan(&total, &duplicates)
 	return total, duplicates, err
+}
+
+// Savepoint marks a point inside the transaction that RollbackTo can return
+// to, so one failing item does not abort a whole batch.
+func (s *SystemTx) Savepoint(ctx context.Context) error {
+	_, err := s.q.ExecContext(ctx, `SAVEPOINT item`)
+	return err
+}
+
+// RollbackTo undoes everything since the last Savepoint.
+func (s *SystemTx) RollbackTo(ctx context.Context) error {
+	_, err := s.q.ExecContext(ctx, `ROLLBACK TO SAVEPOINT item`)
+	return err
+}
+
+// ReleaseSavepoint keeps the work since the last Savepoint.
+func (s *SystemTx) ReleaseSavepoint(ctx context.Context) error {
+	_, err := s.q.ExecContext(ctx, `RELEASE SAVEPOINT item`)
+	return err
 }

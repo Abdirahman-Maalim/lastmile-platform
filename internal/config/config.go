@@ -38,6 +38,7 @@ type Config struct {
 	// Limits.
 	APIRatePerMinute   int
 	ProbeRatePerMinute int
+	ProbeEventsPerMin  int
 	RawRetentionDays   int
 }
 
@@ -111,6 +112,7 @@ func Load() (Config, error) {
 		RetentionEvery:     duration("LASTMILE_RETENTION_EVERY", time.Hour),
 		APIRatePerMinute:   integer("LASTMILE_API_RATE_PER_MINUTE", 120, 1, 100000),
 		ProbeRatePerMinute: integer("LASTMILE_PROBE_RATE_PER_MINUTE", 240, 1, 100000),
+		ProbeEventsPerMin:  integer("LASTMILE_PROBE_EVENTS_PER_MINUTE", 600, 10, 100000),
 		RawRetentionDays:   integer("LASTMILE_RAW_RETENTION_DAYS", 90, 7, 3650),
 		SMTP: SMTP{
 			Host:     get("LASTMILE_SMTP_HOST", ""),
