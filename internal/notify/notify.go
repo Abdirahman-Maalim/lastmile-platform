@@ -28,7 +28,7 @@ type Mailer interface {
 }
 
 // Retry policy for webhooks and emails: 30 s, 1 min, 2 min, ... capped at
-// an hour, giving up after MaxAttempts (about 5 hours in all).
+// an hour, giving up after MaxAttempts (about 3 hours in all).
 const MaxAttempts = 10
 
 func backoff(attempt int) time.Duration {
@@ -96,36 +96,52 @@ func (n *Notifier) Announce(ctx context.Context) error {
 			return err
 		}
 		for _, in := range notices {
-			info := IncidentInfo{ID: in.ID, PlanID: in.PlanID, PlanName: in.PlanName, Network: in.Network,
-				Cause: in.Cause, StartedAt: in.StartedAt, EndedAt: in.EndedAt}
-			subject, body := incidentEmail(in, info)
-
-			if in.Scope == "client" {
-				if in.WebhookURL != "" {
-					key := "incident:" + in.ID + ":" + in.Event + ":webhook"
-					if err := tx.QueueWebhook(ctx, in.ClientID, "", in.Event, key,
-						IncidentPayload{Event: in.Event, Incident: info}, now); err != nil {
-						return err
-					}
-				}
-				if in.AlertEmail != "" && n.Mail != nil {
-					key := "incident:" + in.ID + ":" + in.Event + ":email"
-					if err := tx.QueueEmail(ctx, in.ClientID, key, in.AlertEmail, subject, body, now); err != nil {
-						return err
-					}
-				}
-			} else if n.OwnerEmail != "" && n.Mail != nil {
-				key := "incident:" + in.ID + ":" + in.Event + ":owner"
-				if err := tx.QueueEmail(ctx, "", key, n.OwnerEmail, subject, body, now); err != nil {
+			// Each incident under its own savepoint: one that cannot be
+			// queued is logged and retried, and never blocks the others.
+			if err := tx.Savepoint(ctx); err != nil {
+				return err
+			}
+			if err := n.announceOne(ctx, tx, in, now); err != nil {
+				n.Log.ErrorContext(ctx, "announcing incident failed", "incident", in.ID, "err", err)
+				if err := tx.RollbackTo(ctx); err != nil {
 					return err
 				}
+				continue
 			}
-			if err := tx.MarkIncidentNotified(ctx, in.ID, in.Event, now); err != nil {
+			if err := tx.ReleaseSavepoint(ctx); err != nil {
 				return err
 			}
 		}
 		return nil
 	})
+}
+
+func (n *Notifier) announceOne(ctx context.Context, tx *store.SystemTx, in store.IncidentNotice, now time.Time) error {
+	info := IncidentInfo{ID: in.ID, PlanID: in.PlanID, PlanName: in.PlanName, Network: in.Network,
+		Cause: in.Cause, StartedAt: in.StartedAt, EndedAt: in.EndedAt}
+	subject, body := incidentEmail(in, info)
+
+	if in.Scope == "client" {
+		if in.WebhookURL != "" {
+			key := "incident:" + in.ID + ":" + in.Event + ":webhook"
+			if err := tx.QueueWebhook(ctx, in.ClientID, "", in.Event, key,
+				IncidentPayload{Event: in.Event, Incident: info}, now); err != nil {
+				return err
+			}
+		}
+		if in.AlertEmail != "" && n.Mail != nil {
+			key := "incident:" + in.ID + ":" + in.Event + ":email"
+			if err := tx.QueueEmail(ctx, in.ClientID, key, in.AlertEmail, subject, body, now); err != nil {
+				return err
+			}
+		}
+	} else if n.OwnerEmail != "" && n.Mail != nil {
+		key := "incident:" + in.ID + ":" + in.Event + ":owner"
+		if err := tx.QueueEmail(ctx, "", key, n.OwnerEmail, subject, body, now); err != nil {
+			return err
+		}
+	}
+	return tx.MarkIncidentNotified(ctx, in.ID, in.Event, now)
 }
 
 func incidentEmail(in store.IncidentNotice, info IncidentInfo) (string, string) {
@@ -153,7 +169,16 @@ func incidentEmail(in store.IncidentNotice, info IncidentInfo) (string, string) 
 	if in.Event == "incident.closed" {
 		state = "Resolved"
 	}
-	return fmt.Sprintf("[lastmile] %s: %s", state, what), b.String()
+	return truncateRunes(fmt.Sprintf("[lastmile] %s: %s", state, what), 200), truncateRunes(b.String(), 20000)
+}
+
+// truncateRunes shortens s to at most n characters, as the outbox stores it.
+func truncateRunes(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n-1]) + "…"
 }
 
 // Delivering webhooks -----------------------------------------------------------
@@ -260,7 +285,9 @@ func (n *Notifier) DeliverEmails(ctx context.Context) error {
 	var jobs []store.EmailJob
 	err := n.DB.System(ctx, func(tx *store.SystemTx) error {
 		var err error
-		jobs, err = tx.ClaimEmails(ctx, n.Now(), 2*time.Minute, 10)
+		// The claim outlasts the worst case for the batch (10 x 30 s), so
+		// another server never sends the same email while this one works.
+		jobs, err = tx.ClaimEmails(ctx, n.Now(), 6*time.Minute, 10)
 		return err
 	})
 	if err != nil {
@@ -305,25 +332,37 @@ type HostedSMSPayload struct {
 	Sender     string    `json:"sender"`
 	Body       string    `json:"body"`
 	ReceivedAt time.Time `json:"received_at"`
+	// Duplicate is true when the same text from the same sender already
+	// arrived on this number within 10 minutes.
+	Duplicate bool `json:"duplicate"`
 }
 
 // ForwardHosted is run for every newly stored SMS (as an ingest hook). If
 // the SIM is lent to a platform, it queues the SMS for that platform,
 // counts it for billing and deletes the body from the messages table.
 func (n *Notifier) ForwardHosted(ctx context.Context, tx *store.SystemTx, r store.IngestResult, m store.IncomingSMS) error {
-	if r.SIMID == nil || r.Duplicate {
+	if r.SIMID == nil {
 		return nil
 	}
-	a, ok, err := tx.OpenAllocationForSIM(ctx, *r.SIMID)
-	if err != nil || !ok {
+	a, ok, err := tx.AllocationAt(ctx, *r.SIMID, r.ReceivedAt)
+	if err != nil {
 		return err
+	}
+	if !ok {
+		// A hosting SIM that was not lent when this SMS arrived: nobody
+		// should get it, so its text is deleted.
+		hosting, err := tx.IsHostingSIM(ctx, *r.SIMID)
+		if err != nil || !hosting {
+			return err
+		}
+		return tx.ClearMessageBody(ctx, r.MessageID)
 	}
 	number, err := n.Keys.Decrypt(a.MSISDNEnc(), store.PurposeMSISDN)
 	if err != nil {
 		return err
 	}
 	payload := HostedSMSPayload{Event: "sms.received", MessageID: r.MessageID, Number: string(number),
-		Sender: m.Sender, Body: m.Body, ReceivedAt: m.ReceivedAt}
+		Sender: m.Sender, Body: m.Body, ReceivedAt: r.ReceivedAt, Duplicate: r.Duplicate}
 	now := n.Now()
 	if err := tx.QueueWebhook(ctx, a.ClientID, a.ID, "sms.received", "sms:"+r.MessageID, payload, now); err != nil {
 		return err

@@ -103,7 +103,9 @@ Webhooks are `POST` requests with a JSON body:
               "cause": "3 tests in a row failed on safaricom: …", "started_at": "2026-12-18T10:04:00Z"}}
 ```
 
-Events: `incident.opened`, `incident.closed`, and for testing platforms `sms.received`. Failed deliveries are retried with growing gaps for about 5 hours. Answer with any 2xx status within 10 seconds.
+Events: `incident.opened`, `incident.closed`, and for testing platforms `sms.received`. Failed deliveries are retried with growing gaps for about 3 hours. Answer with any 2xx status within 10 seconds.
+
+Deliveries can arrive out of order (they are sent in parallel and retried independently). Use the times in the body, not arrival order: for example, an `incident.opened` that already has `ended_at` may arrive after its `incident.closed`.
 
 ### Verifying webhooks
 
@@ -113,7 +115,10 @@ Every webhook has a header `X-Lastmile-Signature: t=<unix seconds>,v1=<hex>`, wh
 import hmac, hashlib, time
 
 def verify(secret: str, header: str, body: bytes) -> bool:
-    parts = dict(p.split("=", 1) for p in header.split(","))
+    try:
+        parts = dict(p.split("=", 1) for p in header.split(","))
+    except ValueError:
+        return False
     t, sig = parts.get("t", ""), parts.get("v1", "")
     if not t.isdigit() or abs(time.time() - int(t)) > 300:
         return False
@@ -129,7 +134,10 @@ If we lend you numbers, `GET /v1/hosting/numbers` lists them. Every SMS that arr
 
 ```json
 {"event": "sms.received", "message_id": "…", "number": "+254733000000",
- "sender": "YOURSENDER", "body": "Test 12345", "received_at": "2026-12-18T10:04:05+03:00"}
+ "sender": "YOURSENDER", "body": "Test 12345", "received_at": "2026-12-18T10:04:05+03:00",
+ "duplicate": false}
 ```
+
+`duplicate` is true when the same text from the same sender already arrived on that number within 10 minutes (often a network delivering twice). An SMS goes to the platform the number was lent to **when it arrived**, even if our phone uploads it later.
 
 We do not keep the text once it is delivered.

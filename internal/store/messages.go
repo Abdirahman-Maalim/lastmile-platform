@@ -26,6 +26,8 @@ type IngestResult struct {
 	New        bool // false when the event was already stored
 	Duplicate  bool // same SMS delivered twice
 	Attributed bool // false when the receiving SIM is unknown
+	// ReceivedAt is when the phone received the SMS, on the server's clock.
+	ReceivedAt time.Time
 }
 
 // duplicateWindow is how close two identical messages must be to count as
@@ -35,7 +37,7 @@ const duplicateWindow = 10 * time.Minute
 // IngestSMS stores one SMS event. Re-sending the same event ID is safe: it is
 // recognised and not stored twice, so phones can retry freely.
 func (s *SystemTx) IngestSMS(ctx context.Context, probeID string, offsetMS int64, m IncomingSMS) (IngestResult, error) {
-	res := IngestResult{EventID: m.EventID}
+	res := IngestResult{EventID: m.EventID, ReceivedAt: m.ReceivedAt.Add(time.Duration(offsetMS) * time.Millisecond)}
 
 	simID, err := s.resolveSIM(ctx, probeID, m.Slot)
 	if err != nil {

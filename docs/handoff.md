@@ -42,7 +42,7 @@ All settings are environment variables. Any secret can instead be read from a fi
 | `LASTMILE_TRUSTED_PROXIES` | no | none | Comma-separated CIDRs of your own proxies (for example the cloudflared container's network). Only requests from these may set `CF-Connecting-IP`; without it, rate limits see the proxy's address. |
 | `LASTMILE_LOG_LEVEL` | no | `info` | `debug`, `info`, `warn`, `error`. Logs are JSON on stdout. |
 | `LASTMILE_SMTP_HOST` | no | | Email alerts are off when empty. |
-| `LASTMILE_SMTP_PORT` | no | `587` | STARTTLS is required. |
+| `LASTMILE_SMTP_PORT` | no | `587` | STARTTLS is required; direct-TLS port 465 is not supported. |
 | `LASTMILE_SMTP_USERNAME` | no | | |
 | `LASTMILE_SMTP_PASSWORD` | no | | Secret. |
 | `LASTMILE_SMTP_FROM` | with SMTP | | Sender address. |
@@ -123,7 +123,7 @@ All run inside `lastmile serve`. Each step uses short transactions with `SKIP LO
 | `classify` | `LASTMILE_MATCHER_EVERY` | Decides client, network, probe or unknown; opens incidents after 3 client failures in a row and closes them after 2 successes. |
 | `probe_health` | 30 s | Opens a probe incident when a phone has been quiet for 2 minutes, closes it when it returns, updates phone metrics. |
 | `announce` | `LASTMILE_NOTIFY_EVERY` | Queues a webhook and an email for each incident that opened or closed. Client incidents go to the client; network and probe incidents to `LASTMILE_OWNER_EMAIL`. |
-| `webhooks` | `LASTMILE_NOTIFY_EVERY` | Sends signed webhooks (alerts and hosted SMS), retrying for about 5 hours; payloads are deleted once delivered or given up. |
+| `webhooks` | `LASTMILE_NOTIFY_EVERY` | Sends signed webhooks (alerts and hosted SMS), retrying for about 3 hours; payloads are deleted once delivered or given up. |
 | `emails` | `LASTMILE_NOTIFY_EVERY` | Sends queued email through SMTP with STARTTLS (required), with the same retries. |
 
 ## Self-tests cost airtime
