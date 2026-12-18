@@ -16,6 +16,7 @@ Build with the newest supported Go release so standard-library security fixes ar
 |---|---|
 | `lastmile migrate` | Apply pending migrations as the owner role and grant the runtime role its privileges, then exit. Run before each new version starts. Safe to run twice and safe if two run at once (advisory lock, gives up after 60 s). |
 | `lastmile serve` | Run the API and background workers as the runtime role. Refuses to start if a migration is pending. Stops gracefully on SIGTERM (up to 15 s). |
+| `lastmile admin ...` | Operator commands (clients, API keys, probes, SIMs). Run inside the container, for example `docker exec -it lastmile lastmile admin probe list`. Set `LASTMILE_ADMIN_ACTOR` to your name so the audit log shows who acted. |
 | `lastmile version` | Print the build version. |
 
 ## Ports
@@ -74,3 +75,23 @@ For point-in-time recovery, archive WAL continuously (for example WAL-G or pgBac
 - Metrics: `GET /metrics` on the internal port. `lastmile_worker_runs_total{result="error"}` rising means a background job is failing.
 
 More metrics and suggested alert rules are added as features land; see the end of this file.
+
+## Public endpoints (so far)
+
+| Route | Caller | Auth |
+|---|---|---|
+| `GET /healthz` | Anyone (tunnel health checks) | none |
+| `POST /v1/probe/heartbeat` | Probe phones | probe token |
+| `POST /v1/probe/events` | Probe phones | probe token |
+
+Phones reach the server from mobile networks, so the probe routes must be reachable from the internet. Cloudflare in front can add WAF rules, but must not cache `/v1/*`.
+
+## Metrics (so far)
+
+| Metric | Meaning | Suggested alert |
+|---|---|---|
+| `lastmile_worker_runs_total{worker,result}` | Background job runs | `result="error"` increasing for 10 minutes |
+| `lastmile_probe_heartbeats_total` | Heartbeats received | No increase for 5 minutes: no phone is reporting |
+| `lastmile_probe_events_total{result}` | SMS events: `stored`, `duplicate`, `unattributed`, `repeat`, `rejected` | `rejected` or `unattributed` increasing: a phone is misconfigured |
+
+Per-probe health (last heartbeat, battery, signal) is in the database and is shown by `lastmile admin probe list`; probe-down alerts come with the next feature branch.
