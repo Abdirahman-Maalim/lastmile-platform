@@ -1,0 +1,123 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint and security lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          # Always the newest supported Go release, so security fixes in the
+          # standard library are picked up. go.mod sets the minimum version.
+          go-version: stable
+          check-latest: true
+      - uses: golangci/golangci-lint-action@d583c34f0599d37dbac4a198b9c83201be380893 # v9.3.0
+        with:
+          version: v2.16.0
+
+  test:
+    name: Tests (race detector, real Postgres)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      # Same two roles as production: an owner that migrates, and a runtime
+      # role that is not a superuser and owns nothing, so row-level security
+      # is enforced exactly as on the server.
+      LASTMILE_TEST_DATABASE_URL: postgres://lastmile:lastmile@localhost:5432/lastmile_test?sslmode=disable
+      LASTMILE_TEST_APP_DATABASE_URL: postgres://lastmile_app:lastmile_app@localhost:5432/lastmile_test?sslmode=disable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          # Always the newest supported Go release, so security fixes in the
+          # standard library are picked up. go.mod sets the minimum version.
+          go-version: stable
+          check-latest: true
+      - name: Create the test roles and database
+        env:
+          PGPASSWORD: postgres
+        run: |
+          psql -h localhost -U postgres -v ON_ERROR_STOP=1 \
+            -c "CREATE ROLE lastmile LOGIN PASSWORD 'lastmile' NOSUPERUSER NOBYPASSRLS" \
+            -c "CREATE ROLE lastmile_app LOGIN PASSWORD 'lastmile_app' NOSUPERUSER NOBYPASSRLS" \
+            -c "CREATE DATABASE lastmile_test OWNER lastmile"
+      - name: Check go.mod and go.sum are tidy
+        run: |
+          go mod tidy
+          git diff --exit-code -- go.mod go.sum
+      - name: Test
+        run: go test -race -count=1 -shuffle=on ./...
+
+  vulncheck:
+    name: Known vulnerabilities (govulncheck)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          # Always the newest supported Go release, so security fixes in the
+          # standard library are picked up. go.mod sets the minimum version.
+          go-version: stable
+          check-latest: true
+      - run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
+  secrets:
+    name: Secret scan (gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          check-latest: true
+      # Built from source at a fixed version; the Go checksum database
+      # guarantees the code cannot change under that version.
+      - name: gitleaks (full history)
+        run: |
+          go run github.com/zricethezav/gitleaks/v8@v8.30.1 \
+            git . --config .gitleaks.toml --redact --verbose --exit-code 1
+
+  shell:
+    name: Probe script (shellcheck)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: shellcheck
+        run: |
+          files=$(find . -path ./.git -prune -o -name '*.sh' -type f -print)
+          if [ -n "$files" ]; then
+            # shellcheck disable=SC2086 # word splitting is intended here
+            shellcheck --severity=style $files
+          fi

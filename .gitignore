@@ -1,0 +1,19 @@
+# Build output
+/bin/
+/dist/
+*.test
+*.out
+coverage.*
+
+# Local settings and secrets: never commit these
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+probe/termux/config.env
+
+# Editors and OS
+.idea/
+.vscode/
+.DS_Store

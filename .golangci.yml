@@ -1,0 +1,33 @@
+version: "2"
+
+run:
+  timeout: 5m
+
+linters:
+  default: standard # errcheck, govet, ineffassign, staticcheck, unused
+  enable:
+    - gosec        # security issues
+    - bodyclose    # unclosed HTTP response bodies
+    - errorlint    # correct error wrapping and comparison
+    - noctx        # HTTP requests without a context
+    - rowserrcheck # unchecked rows.Err()
+    - sqlclosecheck
+    - misspell
+    - revive
+  settings:
+    gosec:
+      excludes:
+        - G115 # integer conversions are bounds-checked where they matter
+    revive:
+      rules:
+        - name: exported
+          disabled: true
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters: [gosec, noctx]
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
