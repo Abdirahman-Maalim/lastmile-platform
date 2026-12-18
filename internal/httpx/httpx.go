@@ -20,11 +20,14 @@ import (
 // MaxBodyBytes caps every request body.
 const MaxBodyBytes = 1 << 20 // 1 MiB
 
+// ErrContentType is returned when a request body is not labelled as JSON.
+var ErrContentType = errors.New("send the body as JSON with the header Content-Type: application/json")
+
 // DecodeJSON reads a JSON body strictly: unknown fields and trailing data
 // are rejected, and the body size is capped.
 func DecodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 	if ct := r.Header.Get("Content-Type"); ct != "" && !strings.HasPrefix(ct, "application/json") {
-		return errors.New("Content-Type must be application/json")
+		return ErrContentType
 	}
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxBodyBytes))
 	dec.DisallowUnknownFields()
