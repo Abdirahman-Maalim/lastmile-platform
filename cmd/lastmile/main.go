@@ -15,13 +15,17 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/Abdirahman-Maalim/lastmile-platform/internal/admin"
 	"github.com/Abdirahman-Maalim/lastmile-platform/internal/app"
 	"github.com/Abdirahman-Maalim/lastmile-platform/internal/config"
+	"github.com/Abdirahman-Maalim/lastmile-platform/internal/engine"
 	"github.com/Abdirahman-Maalim/lastmile-platform/internal/ingest"
+	"github.com/Abdirahman-Maalim/lastmile-platform/internal/netguard"
 	"github.com/Abdirahman-Maalim/lastmile-platform/internal/secure"
 	"github.com/Abdirahman-Maalim/lastmile-platform/internal/store"
+	"github.com/Abdirahman-Maalim/lastmile-platform/internal/terms"
 	"github.com/Abdirahman-Maalim/lastmile-platform/migrations"
 )
 
@@ -101,6 +105,12 @@ func run(args []string) error {
 			return err
 		}
 		probes := ingest.New(db, a.Keys, log, a.Metrics, a.IPs, cfg.ProbeRatePerMinute, cfg.ProbeEventsPerMin)
+		eng := engine.New(db, a.Keys, log, a.Metrics, netguard.Options{AllowPrivate: cfg.Development()}, terms.Version, engine.Settings{})
+		a.AddWorker(app.Worker{Name: "schedule", Every: cfg.SchedulerEvery, Run: eng.Schedule})
+		a.AddWorker(app.Worker{Name: "trigger", Every: cfg.SchedulerEvery, Run: eng.Trigger})
+		a.AddWorker(app.Worker{Name: "match", Every: cfg.MatcherEvery, Run: eng.Match})
+		a.AddWorker(app.Worker{Name: "classify", Every: cfg.MatcherEvery, Run: eng.Classify})
+		a.AddWorker(app.Worker{Name: "probe_health", Every: 30 * time.Second, Run: eng.ProbeHealth})
 		log.Info("starting", "version", app.Version, "env", cfg.Env)
 		return a.Run(ctx, a.PublicHandler(func(mux *http.ServeMux) {
 			probes.Routes(mux)

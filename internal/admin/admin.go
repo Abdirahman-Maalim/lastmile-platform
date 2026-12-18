@@ -307,6 +307,26 @@ func init() {
 		})
 	})
 
+	// Self-tests -------------------------------------------------------------
+	register("selftest enable", "[--networks safaricom,airtel,telkom] [--interval 300]   (our phones text each other to tell network faults from client faults)",
+		func(ctx context.Context, e Env, args []string) error {
+			fs := newFlags("selftest enable")
+			networks := fs.String("networks", "safaricom,airtel,telkom", "")
+			interval := fs.Int("interval", 300, "")
+			if err := parse(fs, args); err != nil {
+				return err
+			}
+			return setSelfTests(ctx, e, *networks, *interval, true)
+		})
+	register("selftest disable", "[--networks safaricom,airtel,telkom]", func(ctx context.Context, e Env, args []string) error {
+		fs := newFlags("selftest disable")
+		networks := fs.String("networks", "safaricom,airtel,telkom", "")
+		if err := parse(fs, args); err != nil {
+			return err
+		}
+		return setSelfTests(ctx, e, *networks, 300, false)
+	})
+
 	// SIMs -------------------------------------------------------------------
 	register("sim add", "--probe PROBE_ID --slot 0 --network safaricom|airtel|telkom --msisdn 07XXXXXXXX [--role shared|dedicated|hosting|rotation] [--owner personal|company] [--registration-ref REF]",
 		func(ctx context.Context, e Env, args []string) error {
@@ -402,5 +422,36 @@ func init() {
 			_, err := fmt.Fprintf(e.Out, "sim %s retired\n", *id)
 			return err
 		})
+	})
+}
+
+func setSelfTests(ctx context.Context, e Env, networks string, interval int, enabled bool) error {
+	if interval < 60 || interval > 86400 {
+		return errors.New("--interval must be 60 to 86400 seconds")
+	}
+	var list []string
+	for _, n := range strings.Split(networks, ",") {
+		n = strings.TrimSpace(n)
+		if err := oneOf("networks", n, "safaricom", "airtel", "telkom"); err != nil {
+			return err
+		}
+		if !slices.Contains(list, n) {
+			list = append(list, n)
+		}
+	}
+	return e.DB.System(ctx, func(tx *store.SystemTx) error {
+		plans, err := tx.EnsureSelfTestPlans(ctx, list, interval, enabled)
+		if err != nil {
+			return err
+		}
+		if err := tx.Audit(ctx, e.Actor, "", "selftest.set", map[string]any{"networks": list, "interval": interval, "enabled": enabled}); err != nil {
+			return err
+		}
+		for _, p := range plans {
+			if _, err := fmt.Fprintf(e.Out, "%s: enabled=%v every %ds\n", p.Name, p.Enabled, p.IntervalSeconds); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 }
