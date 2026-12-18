@@ -27,7 +27,8 @@ type Config struct {
 	TrustedProxies []netip.Prefix
 	LogLevel       slog.Level
 
-	SMTP SMTP
+	SMTP       SMTP
+	OwnerEmail string // receives network and probe incident emails
 
 	// Worker timings.
 	SchedulerEvery time.Duration
@@ -114,6 +115,7 @@ func Load() (Config, error) {
 		ProbeRatePerMinute: integer("LASTMILE_PROBE_RATE_PER_MINUTE", 240, 1, 100000),
 		ProbeEventsPerMin:  integer("LASTMILE_PROBE_EVENTS_PER_MINUTE", 600, 10, 100000),
 		RawRetentionDays:   integer("LASTMILE_RAW_RETENTION_DAYS", 90, 7, 3650),
+		OwnerEmail:         get("LASTMILE_OWNER_EMAIL", ""),
 		SMTP: SMTP{
 			Host:     get("LASTMILE_SMTP_HOST", ""),
 			Port:     integer("LASTMILE_SMTP_PORT", 587, 1, 65535),

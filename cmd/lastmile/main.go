@@ -18,11 +18,13 @@ import (
 	"time"
 
 	"github.com/Abdirahman-Maalim/lastmile-platform/internal/admin"
+	"github.com/Abdirahman-Maalim/lastmile-platform/internal/api"
 	"github.com/Abdirahman-Maalim/lastmile-platform/internal/app"
 	"github.com/Abdirahman-Maalim/lastmile-platform/internal/config"
 	"github.com/Abdirahman-Maalim/lastmile-platform/internal/engine"
 	"github.com/Abdirahman-Maalim/lastmile-platform/internal/ingest"
 	"github.com/Abdirahman-Maalim/lastmile-platform/internal/netguard"
+	"github.com/Abdirahman-Maalim/lastmile-platform/internal/notify"
 	"github.com/Abdirahman-Maalim/lastmile-platform/internal/secure"
 	"github.com/Abdirahman-Maalim/lastmile-platform/internal/store"
 	"github.com/Abdirahman-Maalim/lastmile-platform/internal/terms"
@@ -104,16 +106,31 @@ func run(args []string) error {
 		if err != nil {
 			return err
 		}
+		guard := netguard.Options{AllowPrivate: cfg.Development()}
+		var mailer notify.Mailer
+		if cfg.SMTP.Host != "" {
+			mailer = notify.SMTP{Host: cfg.SMTP.Host, Port: cfg.SMTP.Port, Username: cfg.SMTP.Username,
+				Password: cfg.SMTP.Password, From: cfg.SMTP.From}
+		} else {
+			log.Warn("email is not configured (LASTMILE_SMTP_HOST): alerts go by webhook only")
+		}
+		notifier := notify.New(db, a.Keys, log, a.Metrics, guard, mailer, cfg.OwnerEmail)
 		probes := ingest.New(db, a.Keys, log, a.Metrics, a.IPs, cfg.ProbeRatePerMinute, cfg.ProbeEventsPerMin)
-		eng := engine.New(db, a.Keys, log, a.Metrics, netguard.Options{AllowPrivate: cfg.Development()}, terms.Version, engine.Settings{})
+		probes.OnSMS = append(probes.OnSMS, notifier.ForwardHosted)
+		clients := api.New(db, a.Keys, log, a.Metrics, a.IPs, guard, terms.Version, cfg.APIRatePerMinute)
+		eng := engine.New(db, a.Keys, log, a.Metrics, guard, terms.Version, engine.Settings{})
 		a.AddWorker(app.Worker{Name: "schedule", Every: cfg.SchedulerEvery, Run: eng.Schedule})
 		a.AddWorker(app.Worker{Name: "trigger", Every: cfg.SchedulerEvery, Run: eng.Trigger})
 		a.AddWorker(app.Worker{Name: "match", Every: cfg.MatcherEvery, Run: eng.Match})
 		a.AddWorker(app.Worker{Name: "classify", Every: cfg.MatcherEvery, Run: eng.Classify})
 		a.AddWorker(app.Worker{Name: "probe_health", Every: 30 * time.Second, Run: eng.ProbeHealth})
+		a.AddWorker(app.Worker{Name: "announce", Every: cfg.NotifyEvery, Run: notifier.Announce})
+		a.AddWorker(app.Worker{Name: "webhooks", Every: cfg.NotifyEvery, Run: notifier.DeliverWebhooks})
+		a.AddWorker(app.Worker{Name: "emails", Every: cfg.NotifyEvery, Run: notifier.DeliverEmails})
 		log.Info("starting", "version", app.Version, "env", cfg.Env)
 		return a.Run(ctx, a.PublicHandler(func(mux *http.ServeMux) {
 			probes.Routes(mux)
+			clients.Routes(mux)
 		}))
 	case "admin":
 		keys, err := secure.NewKeys(cfg.DataKey)
@@ -124,7 +141,8 @@ func run(args []string) error {
 		if actor == "" {
 			actor = "admin-cli"
 		}
-		err = admin.Run(ctx, admin.Env{DB: db, Keys: keys, Out: os.Stdout, Actor: actor}, args[1:])
+		err = admin.Run(ctx, admin.Env{DB: db, Keys: keys, Out: os.Stdout, Actor: actor,
+			Guard: netguard.Options{AllowPrivate: cfg.Development()}}, args[1:])
 		if errors.Is(err, admin.ErrUsage) {
 			fmt.Fprint(os.Stderr, admin.Usage())
 		}
