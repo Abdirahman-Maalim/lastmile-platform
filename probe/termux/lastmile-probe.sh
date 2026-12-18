@@ -102,11 +102,15 @@ take_lock() {
 	fi
 	local pid
 	pid=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
-	if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+	# After a reboot the PID may belong to another process, so check that it
+	# really is this script before giving up.
+	if [ -n "$pid" ] && grep -qa lastmile-probe "/proc/$pid/cmdline" 2>/dev/null; then
 		die "already running (pid $pid)"
 	fi
 	rm -rf "$LOCK_DIR"
-	take_lock
+	mkdir "$LOCK_DIR" || die "cannot take lock"
+	echo $$ >"$LOCK_DIR/pid"
+	trap 'rm -rf "$LOCK_DIR"' EXIT
 }
 
 api() { # api METHOD PATH [JSON-FILE]
@@ -122,10 +126,15 @@ api() { # api METHOD PATH [JSON-FILE]
 
 # Encrypted buffer -------------------------------------------------------
 
+# Returns non-zero if the event could not be saved; the caller must then
+# stop, so the message is read again next time instead of being lost.
 buffer_put() { # buffer_put EVENT_ID JSON
 	local tmp="$BUFFER_DIR/.$1.tmp"
-	printf '%s' "$2" | openssl enc -aes-256-cbc -pbkdf2 -iter 10000 -salt \
-		-pass file:"$KEY_FILE" -out "$tmp"
+	if ! printf '%s' "$2" | openssl enc -aes-256-cbc -pbkdf2 -iter 10000 -salt \
+		-pass file:"$KEY_FILE" -out "$tmp"; then
+		rm -f "$tmp"
+		return 1
+	fi
 	mv -f "$tmp" "$BUFFER_DIR/$1.enc"
 }
 
@@ -144,10 +153,13 @@ slot_of() {
 	[ -n "$raw" ] || return 0
 	if [ -n "$LASTMILE_SLOT_MAP" ]; then
 		# LASTMILE_SLOT_MAP="value:slot,value:slot", e.g. "1:0,2:1"
-		local pair
-		for pair in ${LASTMILE_SLOT_MAP//,/ }; do
+		local pair pairs
+		IFS=',' read -r -a pairs <<<"$LASTMILE_SLOT_MAP"
+		for pair in "${pairs[@]}"; do
 			if [ "${pair%%:*}" = "$raw" ]; then
-				echo "${pair##*:}"
+				case "${pair##*:}" in
+				[0-3]) echo "${pair##*:}" ;;
+				esac
 				return 0
 			fi
 		done
@@ -158,44 +170,80 @@ slot_of() {
 	esac
 }
 
+# The last SMS id handled, or nothing if unknown (first run, or a damaged
+# state file, which is then treated as a first run).
+last_id() {
+	local v
+	v=$(cat "$LAST_ID_FILE" 2>/dev/null || true)
+	case "$v" in
+	'' | *[!0-9]*) return 0 ;;
+	esac
+	echo "$v"
+}
+
+save_last_id() {
+	case "$1" in
+	'' | *[!0-9]*) return 1 ;;
+	esac
+	printf '%s\n' "$1" >"$LAST_ID_FILE.tmp" && mv -f "$LAST_ID_FILE.tmp" "$LAST_ID_FILE"
+}
+
 read_new_sms() {
-	local last=0 list count=0
-	list=$(termux-sms-list -l 50 -t inbox) || {
-		log "termux-sms-list failed"
-		return 0
-	}
+	local list last count=0
+	if ! list=$(termux-sms-list -l 50 -t inbox 2>/dev/null); then
+		log "termux-sms-list failed (is the SMS permission granted?)"
+		return 1
+	fi
+	if [ "$(jq -r 'type' <<<"$list" 2>/dev/null)" != "array" ]; then
+		log "termux-sms-list did not return a list (is the SMS permission granted?)"
+		return 1
+	fi
+	last=$(last_id)
 	# First run: start from the newest message already on the phone, so old
 	# (possibly personal) messages are never uploaded.
-	if [ ! -f "$LAST_ID_FILE" ]; then
-		jq -r '[.[]._id // 0] | max // 0' <<<"$list" >"$LAST_ID_FILE"
-		log "first run: starting after sms id $(cat "$LAST_ID_FILE")"
+	if [ -z "$last" ]; then
+		last=$(jq -r '[.[]._id | numbers] | max // 0' <<<"$list")
+		save_last_id "$last" || return 1
+		log "first run: starting after sms id $last"
 		return 0
 	fi
-	last=$(cat "$LAST_ID_FILE")
-	local newest="$last" msg id received sender body at slot event_id event
+
+	local newest="$last" msg id received at slot event_id event
 	while IFS= read -r msg; do
-		id=$(jq -r '._id // empty' <<<"$msg")
-		[ -n "$id" ] || continue
-		[ "$id" -gt "$last" ] 2>/dev/null || continue
+		id=$(jq -r '._id' <<<"$msg")
 		received=$(jq -r '.received // empty' <<<"$msg")
-		sender=$(jq -r '.number // .sender // empty' <<<"$msg")
-		body=$(jq -r '.body // ""' <<<"$msg")
-		[ -n "$received" ] && [ -n "$sender" ] || continue
-		# Phone-local time to RFC 3339 with offset.
-		at=$(date -d "$received" +%Y-%m-%dT%H:%M:%S%:z 2>/dev/null) || continue
+		# Phone-local time to RFC 3339 with offset. A message without a
+		# usable time is skipped (it can never be matched).
+		if ! at=$(date -d "$received" +%Y-%m-%dT%H:%M:%S%:z 2>/dev/null); then
+			log "skipping sms $id: unreadable time"
+			newest="$id"
+			continue
+		fi
 		slot=$(slot_of "$msg")
-		event_id="sms-$(printf '%s|%s|%s|%s' "$LASTMILE_DEVICE" "$id" "$received" "$sender" | sha256sum | cut -c1-32)"
-		event=$(jq -nc --arg id "$event_id" --arg sender "$sender" --arg body "$body" \
-			--arg at "$at" --arg slot "$slot" \
-			'{event_id: $id, type: "sms_received", sender: $sender, body: $body, received_at: $at}
-			 + (if $slot == "" then {} else {slot: ($slot | tonumber)} end)')
-		buffer_put "$event_id" "$event"
+		event_id="sms-$(jq -r --arg d "$LASTMILE_DEVICE" '"\($d)|\(._id)|\(.received)|\(.number // .sender // "")"' <<<"$msg" | sha256sum | cut -c1-32)"
+		# The event is built from the message inside jq, so the sender and
+		# body (which anyone can choose by sending an SMS) never pass through
+		# the shell.
+		if ! event=$(jq -c --arg id "$event_id" --arg at "$at" --arg slot "$slot" '
+			{event_id: $id, type: "sms_received",
+			 sender: ((.number // .sender // "") | tostring),
+			 body: ((.body // "") | tostring),
+			 received_at: $at}
+			+ (if $slot == "" then {} else {slot: ($slot | tonumber)} end)' <<<"$msg"); then
+			log "could not build event for sms $id; will retry"
+			break
+		fi
+		if ! buffer_put "$event_id" "$event"; then
+			log "could not save sms $id to the buffer; will retry"
+			break
+		fi
 		count=$((count + 1))
-		[ "$id" -gt "$newest" ] && newest="$id"
-	done < <(jq -c 'sort_by(._id)[]' <<<"$list")
-	# Advance only after the events are safely in the buffer.
+		newest="$id"
+	done < <(jq -c --argjson last "$last" '[.[] | select((._id | type) == "number" and ._id > $last)] | sort_by(._id)[]' <<<"$list")
+
+	# Advance only past messages that are safely in the buffer.
 	if [ "$newest" != "$last" ]; then
-		echo "$newest" >"$LAST_ID_FILE"
+		save_last_id "$newest" || return 1
 		log "buffered $count new sms"
 	fi
 }
@@ -224,17 +272,19 @@ flush_buffer() {
 		return 0
 	fi
 	rm -f "$batch"
+	# Delete what the server accepted and what it rejected for good. Events
+	# rejected as retryable (for example a wrong phone clock) stay buffered.
 	local id n=0
 	while IFS= read -r id; do
 		[[ "$id" =~ ^[A-Za-z0-9._-]{8,128}$ ]] || continue
 		rm -f "$BUFFER_DIR/$id.enc"
 		n=$((n + 1))
-	done < <(jq -r '(.accepted // [])[], ((.rejected // [])[] | .event_id)' <<<"$resp")
+	done < <(jq -r '(.accepted // [])[], ((.rejected // [])[] | select(.retryable != true) | .event_id)' <<<"$resp" 2>/dev/null)
 	local rejected
-	rejected=$(jq -r '(.rejected // []) | length' <<<"$resp")
-	log "sent: $n confirmed, $rejected rejected"
+	rejected=$(jq -r '(.rejected // []) | length' <<<"$resp" 2>/dev/null || echo "?")
+	log "sent: $n removed from buffer, $rejected rejected"
 	if [ "$rejected" != "0" ]; then
-		log "rejected reasons: $(jq -c '[.rejected[].reason] | unique' <<<"$resp")"
+		log "rejected reasons: $(jq -c '[.rejected[] | {reason, retryable}] | unique' <<<"$resp" 2>/dev/null)"
 	fi
 }
 
@@ -284,9 +334,10 @@ cmd_doctor() {
 }
 
 cmd_once() {
-	read_new_sms
-	flush_buffer
-	heartbeat
+	take_lock
+	heartbeat || true
+	read_new_sms || true
+	flush_buffer || true
 }
 
 cmd_run() {
@@ -295,13 +346,15 @@ cmd_run() {
 	log "starting probe $VERSION as $LASTMILE_DEVICE"
 	local last_hb=0 now
 	while true; do
-		read_new_sms || log "read failed"
-		flush_buffer || log "flush failed"
+		# Heartbeat first, so the server knows the phone's clock before it
+		# receives events.
 		now=$(date +%s)
 		if [ $((now - last_hb)) -ge "$LASTMILE_HEARTBEAT_SECONDS" ]; then
 			heartbeat || log "heartbeat error"
 			last_hb=$now
 		fi
+		read_new_sms || log "read failed; will retry"
+		flush_buffer || log "flush failed; will retry"
 		sleep "$LASTMILE_POLL_SECONDS"
 	done
 }
@@ -310,8 +363,14 @@ main() {
 	mkdir -p "$STATE_DIR"
 	load_config
 	case "${1:-}" in
-	run) require_tools && cmd_run ;;
-	once) require_tools && cmd_once ;;
+	run)
+		require_tools
+		cmd_run
+		;;
+	once)
+		require_tools
+		cmd_once
+		;;
 	doctor) cmd_doctor ;;
 	*)
 		echo "usage: $0 run|once|doctor" >&2

@@ -46,7 +46,13 @@ The probe token is printed once. You put it on the phone next.
 
 ## 5. Install the script
 
-Copy `lastmile-probe.sh`, `boot-lastmile.sh` and `config.env.example` to the phone (for example from this repo, using `curl` on the raw file URLs, or over USB), then:
+Copy `lastmile-probe.sh`, `boot-lastmile.sh` and `config.env.example` to the phone (over USB, or with `curl` from a specific commit's raw file URLs, not from a branch), then check them against `SHA256SUMS` from the same commit:
+
+```sh
+sha256sum -c SHA256SUMS
+```
+
+Every line must say `OK`. CI keeps `SHA256SUMS` in step with the scripts. Then:
 
 ```sh
 mkdir -p ~/lastmile ~/.config/lastmile ~/.termux/boot
@@ -80,11 +86,15 @@ Then start it: `~/lastmile/lastmile-probe.sh once` for one round, then reboot th
 lastmile admin probe revoke --id <PROBE_ID>
 ```
 
-The token stops working at once and the phone's SIMs are retired, so no tests use them. Then block the SIMs with the network. Buffered messages on the phone are encrypted.
+The token stops working at once and the phone's SIMs are retired, so no tests use them. Then block the SIMs with the network.
+
+The buffer is encrypted, but its key is stored on the same phone. That protects against casual browsing and backups, not against someone who has the phone unlocked. This is why the screen lock and quick revocation matter. Buffered events are only messages received in the last few minutes while offline, and one-time codes in them are short-lived.
 
 ## What the script does and does not do
 
 - On first run it starts **after** the newest SMS already on the phone, so old messages are never uploaded.
-- It reads new SMS, saves each as an encrypted file, sends them in batches and deletes each file only when the server confirms it. Offline periods lose nothing, and resending never creates duplicates.
+- It reads new SMS, saves each as an encrypted file, sends them in batches and deletes each file only when the server confirms it or rejects it for good. Rejections that can succeed later (such as a wrong phone clock) are kept and retried. Offline periods lose nothing, and resending never creates duplicates.
+- If anything fails (no SMS permission, a full disk), it stops and retries, rather than skipping messages.
+- Message text that anyone can choose by sending an SMS never passes through the shell.
 - It never writes message text or the token to its log (`~/.local/state/lastmile/probe.log`).
 - It only talks to your server, over https.

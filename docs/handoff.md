@@ -47,7 +47,8 @@ All settings are environment variables. Any secret can instead be read from a fi
 | `LASTMILE_SMTP_PASSWORD` | no | | Secret. |
 | `LASTMILE_SMTP_FROM` | with SMTP | | Sender address. |
 | `LASTMILE_API_RATE_PER_MINUTE` | no | `120` | Per client API key. |
-| `LASTMILE_PROBE_RATE_PER_MINUTE` | no | `240` | Per probe. |
+| `LASTMILE_PROBE_RATE_PER_MINUTE` | no | `240` | Requests per probe. |
+| `LASTMILE_PROBE_EVENTS_PER_MINUTE` | no | `600` | SMS events per probe, so a stolen token cannot flood storage. Over-budget batches get HTTP 429 and the phone keeps them. |
 | `LASTMILE_RAW_RETENTION_DAYS` | no | `90` | Raw runs and messages older than this are deleted after daily aggregates are saved. |
 | `LASTMILE_SCHEDULER_EVERY`, `LASTMILE_MATCHER_EVERY`, `LASTMILE_NOTIFY_EVERY` | no | `5s` | Worker intervals. |
 | `LASTMILE_RETENTION_EVERY` | no | `1h` | Retention job interval. |
@@ -92,6 +93,10 @@ Phones reach the server from mobile networks, so the probe routes must be reacha
 |---|---|---|
 | `lastmile_worker_runs_total{worker,result}` | Background job runs | `result="error"` increasing for 10 minutes |
 | `lastmile_probe_heartbeats_total` | Heartbeats received | No increase for 5 minutes: no phone is reporting |
-| `lastmile_probe_events_total{result}` | SMS events: `stored`, `duplicate`, `unattributed`, `repeat`, `rejected` | `rejected` or `unattributed` increasing: a phone is misconfigured |
+| `lastmile_probe_events_total{result}` | SMS events: `stored`, `duplicate`, `unattributed`, `repeat`, `rejected`, `error`, `over_budget` | `rejected` or `unattributed` increasing: a phone is misconfigured. `over_budget` above zero: a probe is sending far more than normal (stolen token?) |
 
 Per-probe health (last heartbeat, battery, signal) is in the database and is shown by `lastmile admin probe list`; probe-down alerts come with the next feature branch.
+
+## Known limits
+
+- Clock correction uses the phone's clock offset at upload time. A message buffered while offline across a change of the phone's clock gets the new offset. Phones use network time, so this is rare.
