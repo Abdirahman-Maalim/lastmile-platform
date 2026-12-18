@@ -22,7 +22,10 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: go.mod
+          # Always the newest supported Go release, so security fixes in the
+          # standard library are picked up. go.mod sets the minimum version.
+          go-version: stable
+          check-latest: true
       - uses: golangci/golangci-lint-action@d583c34f0599d37dbac4a198b9c83201be380893 # v9.3.0
         with:
           version: v2.16.0
@@ -49,7 +52,10 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: go.mod
+          # Always the newest supported Go release, so security fixes in the
+          # standard library are picked up. go.mod sets the minimum version.
+          go-version: stable
+          check-latest: true
       - name: Create the test role and database
         env:
           PGPASSWORD: postgres
@@ -73,7 +79,10 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: go.mod
+          # Always the newest supported Go release, so security fixes in the
+          # standard library are picked up. go.mod sets the minimum version.
+          go-version: stable
+          check-latest: true
       - run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
   secrets:
@@ -84,9 +93,10 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2.3.9
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: gitleaks (full history)
+        run: |
+          docker run --rm -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:v8.30.1 \
+            git /repo --config /repo/.gitleaks.toml --redact --verbose --exit-code 1
 
   shell:
     name: Probe script (shellcheck)
@@ -97,5 +107,8 @@ jobs:
           persist-credentials: false
       - name: shellcheck
         run: |
-          files=$(find probe -name '*.sh' -type f)
-          if [ -n "$files" ]; then shellcheck --severity=style $files; fi
+          files=$(find . -path ./.git -prune -o -name '*.sh' -type f -print)
+          if [ -n "$files" ]; then
+            # shellcheck disable=SC2086 # word splitting is intended here
+            shellcheck --severity=style $files
+          fi

@@ -62,7 +62,7 @@ func Load() (Config, error) {
 	}
 	secret := func(name string) string {
 		if path := os.Getenv(name + "_FILE"); path != "" {
-			b, err := os.ReadFile(path) // #nosec G304 -- path comes from the operator
+			b, err := os.ReadFile(path) //nolint:gosec // the path is set by the operator, not by a request
 			if err != nil {
 				errs = append(errs, fmt.Errorf("%s_FILE: %w", name, err))
 				return ""

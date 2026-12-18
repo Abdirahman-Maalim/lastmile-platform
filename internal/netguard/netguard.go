@@ -170,5 +170,7 @@ func Do(ctx context.Context, c *http.Client, req *http.Request, opts Options) (*
 	if _, err := ValidateURL(req.URL.String(), opts); err != nil {
 		return nil, err
 	}
-	return c.Do(req.WithContext(ctx))
+	// The URL was validated above and the client's dialer blocks internal
+	// addresses, which is exactly the protection the linter asks for.
+	return c.Do(req.WithContext(ctx)) //nolint:gosec // guarded client, see package doc
 }
