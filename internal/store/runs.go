@@ -169,12 +169,14 @@ func (s *SystemTx) QueueRun(ctx context.Context, n NewRun) (string, error) {
 	return id, mapErr(err)
 }
 
-// AddUsage adds to a client's usage counter for the day.
-func (s *SystemTx) AddUsage(ctx context.Context, clientID string, day time.Time, metric string, n int) error {
+// AddUsage adds to a client's usage counter for the Nairobi day that at
+// falls in, the same day boundaries as reports and retention.
+func (s *SystemTx) AddUsage(ctx context.Context, clientID string, at time.Time, metric string, n int) error {
 	_, err := s.q.ExecContext(ctx, `
-		INSERT INTO usage_daily (client_id, day, metric, count) VALUES ($1, $2::date, $3, $4)
+		INSERT INTO usage_daily (client_id, day, metric, count)
+		VALUES ($1, ($2::timestamptz AT TIME ZONE '`+ReportTimeZone+`')::date, $3, $4)
 		ON CONFLICT (client_id, day, metric) DO UPDATE SET count = usage_daily.count + EXCLUDED.count`,
-		clientID, day.UTC().Format("2006-01-02"), metric, n)
+		clientID, at, metric, n)
 	return err
 }
 

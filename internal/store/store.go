@@ -46,7 +46,8 @@ func Open(ctx context.Context, url string) (*DB, error) {
 	var owned int
 	err = pool.QueryRowContext(ctx, `
 		SELECT r.rolsuper OR r.rolbypassrls,
-		       (SELECT count(*) FROM pg_tables WHERE schemaname = current_schema() AND tableowner = current_user)
+		       (SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+		        WHERE n.nspname = current_schema() AND c.relowner = r.oid)
 		FROM pg_roles r WHERE r.rolname = current_user`).Scan(&bypass, &owned)
 	if err != nil {
 		_ = pool.Close()
@@ -58,7 +59,7 @@ func Open(ctx context.Context, url string) (*DB, error) {
 	}
 	if owned > 0 {
 		_ = pool.Close()
-		return nil, errors.New("refusing to run as a role that owns tables: use the separate runtime role, and the owner role only for migrations")
+		return nil, errors.New("refusing to run as a role that owns tables or other relations: use the separate runtime role, and the owner role only for migrations")
 	}
 	return &DB{sql: pool}, nil
 }
