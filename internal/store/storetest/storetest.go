@@ -76,6 +76,57 @@ func withSearchPath(url, schema string) string {
 
 // New returns a store connected as the runtime role to a migrated schema.
 func New(t testing.TB) *store.DB {
+	db, _ := NewWithRaw(t)
+	return db
+}
+
+// Raw runs assertion queries in system scope on a test schema, for checks
+// the store has no method for.
+type Raw struct {
+	t  testing.TB
+	db *sql.DB
+}
+
+// Count runs a query returning one integer.
+func (r Raw) Count(query string, args ...any) int {
+	r.t.Helper()
+	tx, err := r.db.BeginTx(context.Background(), nil)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(context.Background(), `SELECT set_config('lastmile.scope', 'system', true)`); err != nil {
+		r.t.Fatal(err)
+	}
+	var n int
+	if err := tx.QueryRowContext(context.Background(), query, args...).Scan(&n); err != nil {
+		r.t.Fatalf("%s: %v", query, err)
+	}
+	return n
+}
+
+// Exec runs a statement in system scope.
+func (r Raw) Exec(query string, args ...any) {
+	r.t.Helper()
+	ctx := context.Background()
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `SELECT set_config('lastmile.scope', 'system', true)`); err != nil {
+		r.t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+		r.t.Fatalf("%s: %v", query, err)
+	}
+	if err := tx.Commit(); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+// NewWithRaw is New plus a Raw helper on the same schema.
+func NewWithRaw(t testing.TB) (*store.DB, Raw) {
 	t.Helper()
 	s := NewSchema(t)
 	ctx := context.Background()
@@ -92,5 +143,10 @@ func New(t testing.TB) *store.DB {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	return db
+	raw, err := sql.Open("postgres", s.AppURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = raw.Close() })
+	return db, Raw{t: t, db: raw}
 }

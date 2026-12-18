@@ -18,11 +18,11 @@ In Termux:
 
 ```sh
 pkg update && pkg upgrade
-pkg install termux-api curl jq openssl-tool coreutils
+pkg install termux-api curl jq openssl-tool coreutils procps
 termux-setup-storage   # not strictly needed, but avoids permission prompts later
 ```
 
-When asked, allow Termux:API to read SMS (Android settings → Apps → Termux:API → Permissions → SMS).
+When asked, allow Termux:API to read and send SMS (Android settings → Apps → Termux:API → Permissions → SMS). Sending is used for self-tests, where our phones text each other; put the SIMs on an SMS bundle.
 
 ## 3. Phone settings
 
@@ -96,5 +96,6 @@ The buffer is encrypted, but its key is stored on the same phone. That protects 
 - It reads new SMS, saves each as an encrypted file, sends them in batches and deletes each file only when the server confirms it or rejects it for good. Rejections that can succeed later (such as a wrong phone clock) are kept and retried. Offline periods lose nothing, and resending never creates duplicates.
 - If anything fails (no SMS permission, a full disk), it stops and retries, rather than skipping messages.
 - Message text that anyone can choose by sending an SMS never passes through the shell.
+- It sends self-test SMS only in the exact lastmile format, only to Kenyan mobile numbers, at most `LASTMILE_MAX_SELFTESTS_PER_HOUR` an hour, and, if you set `LASTMILE_SELFTEST_ALLOWLIST`, only to your own SIMs. Even a compromised server cannot make it text freely.
 - It never writes message text or the token to its log (`~/.local/state/lastmile/probe.log`).
 - It only talks to your server, over https.

@@ -12,7 +12,9 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"time"
 
+	"github.com/Abdirahman-Maalim/lastmile-platform/internal/netguard"
 	"github.com/Abdirahman-Maalim/lastmile-platform/internal/secure"
 	"github.com/Abdirahman-Maalim/lastmile-platform/internal/sms"
 	"github.com/Abdirahman-Maalim/lastmile-platform/internal/store"
@@ -24,6 +26,7 @@ type Env struct {
 	Keys  *secure.Keys
 	Out   io.Writer
 	Actor string // recorded in the audit log
+	Guard netguard.Options
 }
 
 type command struct {
@@ -307,6 +310,114 @@ func init() {
 		})
 	})
 
+	// Self-tests -------------------------------------------------------------
+	register("selftest enable", "[--networks safaricom,airtel,telkom] [--interval 600]   (our phones text each other to tell network faults from client faults)",
+		func(ctx context.Context, e Env, args []string) error {
+			fs := newFlags("selftest enable")
+			networks := fs.String("networks", "safaricom,airtel,telkom", "")
+			interval := fs.Int("interval", 600, "")
+			if err := parse(fs, args); err != nil {
+				return err
+			}
+			return setSelfTests(ctx, e, *networks, *interval, true)
+		})
+	register("selftest disable", "[--networks safaricom,airtel,telkom]", func(ctx context.Context, e Env, args []string) error {
+		fs := newFlags("selftest disable")
+		networks := fs.String("networks", "safaricom,airtel,telkom", "")
+		if err := parse(fs, args); err != nil {
+			return err
+		}
+		return setSelfTests(ctx, e, *networks, 600, false)
+	})
+
+	// Number hosting -------------------------------------------------------
+	register("hosting allocate", "--client CLIENT_ID --sim SIM_ID --webhook https://...   (lend a hosting SIM to a testing platform)",
+		func(ctx context.Context, e Env, args []string) error {
+			fs := newFlags("hosting allocate")
+			client := fs.String("client", "", "")
+			sim := fs.String("sim", "", "")
+			hook := fs.String("webhook", "", "")
+			if err := parse(fs, args, "client", "sim", "webhook"); err != nil {
+				return err
+			}
+			if _, err := netguard.ValidateURL(*hook, e.Guard); err != nil {
+				return errors.New("--webhook must be a public https address")
+			}
+			return e.DB.System(ctx, func(tx *store.SystemTx) error {
+				c, err := tx.GetClient(ctx, *client)
+				if err != nil {
+					return err
+				}
+				if c.Internal {
+					return errors.New("cannot lend numbers to the internal client")
+				}
+				secret, a, err := tx.CreateAllocation(ctx, e.Keys, c.ID, *sim, *hook, time.Now())
+				if errors.Is(err, store.ErrConflict) {
+					return errors.New("that SIM is already lent; end its allocation first")
+				}
+				if err != nil {
+					return err
+				}
+				if err := tx.Audit(ctx, e.Actor, c.ID, "hosting.allocate", map[string]any{"allocation_id": a.ID, "sim_id": *sim}); err != nil {
+					return err
+				}
+				_, err = fmt.Fprintf(e.Out, "allocation %s created for %s\nwebhook signing secret (shown once; give it to the platform securely):\n%s\n", a.ID, c.Name, secret)
+				return err
+			})
+		})
+	register("hosting end", "--id ALLOCATION_ID", func(ctx context.Context, e Env, args []string) error {
+		fs := newFlags("hosting end")
+		id := fs.String("id", "", "")
+		if err := parse(fs, args, "id"); err != nil {
+			return err
+		}
+		return e.DB.System(ctx, func(tx *store.SystemTx) error {
+			if err := tx.EndAllocation(ctx, *id, time.Now()); err != nil {
+				return err
+			}
+			if err := tx.Audit(ctx, e.Actor, "", "hosting.end", map[string]any{"allocation_id": *id}); err != nil {
+				return err
+			}
+			_, err := fmt.Fprintf(e.Out, "allocation %s ended\n", *id)
+			return err
+		})
+	})
+	register("hosting list", "", func(ctx context.Context, e Env, args []string) error {
+		if err := parse(newFlags("hosting list"), args); err != nil {
+			return err
+		}
+		return e.DB.System(ctx, func(tx *store.SystemTx) error {
+			as, err := tx.ListAllocations(ctx)
+			if err != nil {
+				return err
+			}
+			return printJSON(e.Out, as)
+		})
+	})
+	register("usage show", "--client CLIENT_ID [--month 2026-12]   (counts for invoicing)", func(ctx context.Context, e Env, args []string) error {
+		fs := newFlags("usage show")
+		client := fs.String("client", "", "")
+		month := fs.String("month", time.Now().UTC().Format("2006-01"), "")
+		if err := parse(fs, args, "client"); err != nil {
+			return err
+		}
+		start, err := time.Parse("2006-01", *month)
+		if err != nil {
+			return errors.New("--month must look like 2026-12")
+		}
+		return e.DB.System(ctx, func(tx *store.SystemTx) error {
+			days, err := tx.UsageForClient(ctx, *client, start, start.AddDate(0, 1, -1))
+			if err != nil {
+				return err
+			}
+			totals := map[string]int64{}
+			for _, d := range days {
+				totals[d.Metric] += d.Count
+			}
+			return printJSON(e.Out, map[string]any{"client_id": *client, "month": *month, "totals": totals})
+		})
+	})
+
 	// SIMs -------------------------------------------------------------------
 	register("sim add", "--probe PROBE_ID --slot 0 --network safaricom|airtel|telkom --msisdn 07XXXXXXXX [--role shared|dedicated|hosting|rotation] [--owner personal|company] [--registration-ref REF]",
 		func(ctx context.Context, e Env, args []string) error {
@@ -402,5 +513,36 @@ func init() {
 			_, err := fmt.Fprintf(e.Out, "sim %s retired\n", *id)
 			return err
 		})
+	})
+}
+
+func setSelfTests(ctx context.Context, e Env, networks string, interval int, enabled bool) error {
+	if interval < 60 || interval > 86400 {
+		return errors.New("--interval must be 60 to 86400 seconds")
+	}
+	var list []string
+	for _, n := range strings.Split(networks, ",") {
+		n = strings.TrimSpace(n)
+		if err := oneOf("networks", n, "safaricom", "airtel", "telkom"); err != nil {
+			return err
+		}
+		if !slices.Contains(list, n) {
+			list = append(list, n)
+		}
+	}
+	return e.DB.System(ctx, func(tx *store.SystemTx) error {
+		plans, err := tx.EnsureSelfTestPlans(ctx, list, interval, enabled)
+		if err != nil {
+			return err
+		}
+		if err := tx.Audit(ctx, e.Actor, "", "selftest.set", map[string]any{"networks": list, "interval": interval, "enabled": enabled}); err != nil {
+			return err
+		}
+		for _, p := range plans {
+			if _, err := fmt.Fprintf(e.Out, "%s: enabled=%v every %ds\n", p.Name, p.Enabled, p.IntervalSeconds); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 }

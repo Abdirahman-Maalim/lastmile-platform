@@ -5,7 +5,9 @@
 # file in a local buffer, and sends the buffer to the lastmile server. A
 # file is deleted only after the server confirms it, so nothing is lost
 # while the phone is offline, and resending is safe because every event has
-# a fixed ID. It also sends a heartbeat with battery, signal and clock.
+# a fixed ID. It also sends a heartbeat with battery, signal and clock, and
+# sends the self-test SMS the server asks for (our phones texting each
+# other, which tells network faults apart from client faults).
 #
 # Usage:
 #   lastmile-probe.sh run      run forever (started at boot by Termux:Boot)
@@ -27,6 +29,7 @@ readonly LOCK_DIR="$STATE_DIR/lock"
 readonly KEY_FILE="$CONFIG_DIR/buffer.key"
 readonly HEADER_FILE="$STATE_DIR/auth.header"
 readonly LAST_ID_FILE="$STATE_DIR/last_sms_id"
+readonly SENT_LOG="$STATE_DIR/selftests_sent"
 readonly MAX_BATCH=100
 
 log() {
@@ -60,6 +63,11 @@ load_config() {
 	LASTMILE_SLOT_FIELD="${LASTMILE_SLOT_FIELD:-}"
 	LASTMILE_SLOT_MAP="${LASTMILE_SLOT_MAP:-}"
 	LASTMILE_ALLOW_HTTP="${LASTMILE_ALLOW_HTTP:-0}"
+	LASTMILE_MAX_SELFTESTS_PER_HOUR="${LASTMILE_MAX_SELFTESTS_PER_HOUR:-20}"
+	LASTMILE_SELFTEST_ALLOWLIST="${LASTMILE_SELFTEST_ALLOWLIST:-}"
+	case "$LASTMILE_MAX_SELFTESTS_PER_HOUR" in
+	'' | *[!0-9]*) die "LASTMILE_MAX_SELFTESTS_PER_HOUR must be a number" ;;
+	esac
 
 	case "$LASTMILE_SERVER" in
 	https://*) ;;
@@ -85,7 +93,7 @@ load_config() {
 
 require_tools() {
 	local missing=()
-	for t in curl jq openssl sha256sum termux-sms-list termux-battery-status termux-telephony-cellinfo; do
+	for t in curl jq openssl sha256sum termux-sms-list termux-sms-send termux-battery-status termux-telephony-cellinfo; do
 		command -v "$t" >/dev/null 2>&1 || missing+=("$t")
 	done
 	if [ "${#missing[@]}" -gt 0 ]; then
@@ -288,6 +296,70 @@ flush_buffer() {
 	fi
 }
 
+# Self-tests --------------------------------------------------------------
+
+# selftest_allowed TO: the phone's own limits on sending, so even a
+# compromised server cannot make it spend airtime freely or text strangers.
+# At most LASTMILE_MAX_SELFTESTS_PER_HOUR sends per hour, and, if
+# LASTMILE_SELFTEST_ALLOWLIST is set, only to those numbers (our own SIMs).
+selftest_allowed() {
+	local to="$1" now cutoff recent n
+	if [ -n "$LASTMILE_SELFTEST_ALLOWLIST" ]; then
+		case ",$LASTMILE_SELFTEST_ALLOWLIST," in
+		*",$to,"*) ;;
+		*) return 1 ;;
+		esac
+	fi
+	now=$(date +%s)
+	cutoff=$((now - 3600))
+	recent=""
+	if [ -f "$SENT_LOG" ]; then
+		recent=$(awk -v c="$cutoff" '$1 >= c' "$SENT_LOG")
+	fi
+	n=0
+	[ -n "$recent" ] && n=$(wc -l <<<"$recent")
+	[ "$n" -lt "$LASTMILE_MAX_SELFTESTS_PER_HOUR" ] || return 1
+	{ [ -n "$recent" ] && printf '%s\n' "$recent"; echo "$now"; } >"$SENT_LOG.tmp" && mv -f "$SENT_LOG.tmp" "$SENT_LOG"
+}
+
+# Fetches self-test tasks, sends each SMS from the requested SIM slot, and
+# buffers the result for the server. Every field is checked before use: the
+# number must be a Kenyan mobile, the slot 0-3 and the text a short
+# lastmile check message.
+do_tasks() {
+	local resp task run_id to slot body ok err sent_at event
+	if ! resp=$(api GET /v1/probe/tasks 2>&1); then
+		log "fetching tasks failed: $(head -c 200 <<<"$resp")"
+		return 1
+	fi
+	while IFS= read -r task; do
+		run_id=$(jq -r '.run_id // ""' <<<"$task")
+		to=$(jq -r '.to // ""' <<<"$task")
+		slot=$(jq -r '.slot // ""' <<<"$task")
+		body=$(jq -r '.body // ""' <<<"$task")
+		if ! [[ "$run_id" =~ ^[0-9a-f-]{36}$ && "$to" =~ ^\+254[17][0-9]{8}$ && "$slot" =~ ^[0-3]$ && "$body" =~ ^lastmile\ check\ LM[0-9a-f]{8}$ ]]; then
+			log "ignoring a malformed task"
+			continue
+		fi
+		sent_at=$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)
+		ok=true
+		err=""
+		if ! selftest_allowed "$to"; then
+			ok=false
+			err="refused by the phone's own limits"
+		elif ! termux-sms-send -n "$to" -s "$slot" "$body" </dev/null >/dev/null 2>&1; then
+			ok=false
+			err="termux-sms-send failed"
+		fi
+		event=$(jq -nc --arg id "sent-$run_id" --arg run "$run_id" --arg at "$sent_at" --argjson ok "$ok" --arg err "$err" \
+			'{event_id: $id, type: "sms_sent", run_id: $run, sent_at: $at, ok: $ok} + (if $err == "" then {} else {error: $err} end)')
+		if ! buffer_put "sent-$run_id" "$event"; then
+			log "could not save the result of self-test $run_id"
+		fi
+		log "self-test $run_id sent from slot $slot: ok=$ok"
+	done < <(jq -c '(.tasks // [])[]' <<<"$resp" 2>/dev/null)
+}
+
 heartbeat() {
 	local battery cell pct charging signal hb resp
 	battery=$(termux-battery-status 2>/dev/null || echo '{}')
@@ -336,6 +408,7 @@ cmd_doctor() {
 cmd_once() {
 	take_lock
 	heartbeat || true
+	do_tasks || true
 	read_new_sms || true
 	flush_buffer || true
 }
@@ -353,6 +426,7 @@ cmd_run() {
 			heartbeat || log "heartbeat error"
 			last_hb=$now
 		fi
+		do_tasks || log "tasks failed; will retry"
 		read_new_sms || log "read failed; will retry"
 		flush_buffer || log "flush failed; will retry"
 		sleep "$LASTMILE_POLL_SECONDS"

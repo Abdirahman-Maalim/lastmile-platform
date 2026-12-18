@@ -14,6 +14,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/Abdirahman-Maalim/lastmile-platform/internal/engine"
 	"github.com/Abdirahman-Maalim/lastmile-platform/internal/httpx"
 	"github.com/Abdirahman-Maalim/lastmile-platform/internal/metrics"
 	"github.com/Abdirahman-Maalim/lastmile-platform/internal/secure"
@@ -72,6 +73,7 @@ func New(db *store.DB, keys *secure.Keys, log *slog.Logger, reg *metrics.Registr
 func (h *Handler) Routes(mux *http.ServeMux) {
 	mux.Handle("POST /v1/probe/heartbeat", h.auth(h.heartbeat))
 	mux.Handle("POST /v1/probe/events", h.auth(h.ingestEvents))
+	mux.Handle("GET /v1/probe/tasks", h.auth(h.tasks))
 }
 
 type probeHandler func(w http.ResponseWriter, r *http.Request, probeID string)
@@ -185,15 +187,25 @@ func (h *Handler) heartbeat(w http.ResponseWriter, r *http.Request, probeID stri
 
 // Events -----------------------------------------------------------------
 
+// event is one item in a batch. Type "sms_received" reports an incoming
+// SMS; type "sms_sent" reports the result of a self-test task.
 type event struct {
-	EventID    string     `json:"event_id"`
-	Type       string     `json:"type"`
+	EventID string `json:"event_id"`
+	Type    string `json:"type"`
+
+	// sms_received
 	Slot       *int       `json:"slot"`
 	Sender     string     `json:"sender"`
 	Body       string     `json:"body"`
 	ReceivedAt time.Time  `json:"received_at"`
 	SMSCAt     *time.Time `json:"smsc_at"`
 	Parts      int        `json:"parts"`
+
+	// sms_sent
+	RunID  string    `json:"run_id"`
+	SentAt time.Time `json:"sent_at"`
+	OK     *bool     `json:"ok"`
+	Error  string    `json:"error"`
 }
 
 type eventsRequest struct {
@@ -234,11 +246,29 @@ func validEventID(s string) bool {
 // help; an empty reason means the event is valid. The sender must already
 // be normalised into e.Sender.
 func (h *Handler) validate(e event, now time.Time, offset time.Duration) (string, bool) {
-	switch {
-	case !validEventID(e.EventID):
+	if !validEventID(e.EventID) {
 		return "event_id must be 8 to 128 letters, digits, '-', '_' or '.'", false
-	case e.Type != "sms_received":
+	}
+	switch e.Type {
+	case "sms_received":
+	case "sms_sent":
+		switch {
+		case !store.ValidID(e.RunID):
+			return "run_id is not valid", false
+		case e.OK == nil:
+			return "ok is required", false
+		case len(e.Error) > 500 || hasControl(e.Error, false):
+			return "error must be at most 500 printable characters", false
+		case e.SentAt.IsZero():
+			return "sent_at is required", false
+		case absDuration(now.Sub(e.SentAt.Add(offset))) > maxClockSkew:
+			return "sent_at is too far from server time; check the phone clock", true
+		}
+		return "", false
+	default:
 		return "unknown event type", false
+	}
+	switch {
 	case e.Slot != nil && (*e.Slot < 0 || *e.Slot > 3):
 		return "slot must be 0 to 3", false
 	case e.Sender == "" || len(e.Sender) > 64 || hasControl(e.Sender, false):
@@ -321,6 +351,17 @@ func (h *Handler) ingestEvents(w http.ResponseWriter, r *http.Request, probeID s
 				h.events.Inc("rejected")
 				continue
 			}
+			if e.Type == "sms_sent" {
+				// Reporting the same result twice, or a run this probe does
+				// not own, changes nothing; either way the phone can drop it.
+				err := tx.ProbeReportedSend(ctx, probeID, e.RunID, e.SentAt.Add(offset), *e.OK, e.Error)
+				if err != nil && !errors.Is(err, store.ErrNotFound) {
+					return err
+				}
+				resp.Accepted = append(resp.Accepted, e.EventID)
+				h.events.Inc("send_report")
+				continue
+			}
 			m := store.IncomingSMS{
 				EventID:    e.EventID,
 				Slot:       e.Slot,
@@ -389,4 +430,41 @@ func absDuration(d time.Duration) time.Duration {
 		return -d
 	}
 	return d
+}
+
+// Tasks ------------------------------------------------------------------
+
+type task struct {
+	RunID string `json:"run_id"`
+	Slot  int    `json:"slot"`
+	To    string `json:"to"`
+	Body  string `json:"body"`
+}
+
+// tasks hands the phone the self-test SMS it should send now. Each task is
+// given out once; the phone reports the result as an sms_sent event.
+func (h *Handler) tasks(w http.ResponseWriter, r *http.Request, probeID string) {
+	ctx := r.Context()
+	out := struct {
+		Tasks []task `json:"tasks"`
+	}{Tasks: []task{}}
+	err := h.DB.System(ctx, func(tx *store.SystemTx) error {
+		claimed, err := tx.ClaimProbeTasks(ctx, probeID, h.Now(), 2*time.Minute, 10)
+		if err != nil {
+			return err
+		}
+		for _, t := range claimed {
+			to, err := h.Keys.Decrypt(t.TargetMSISDNEnc, store.PurposeMSISDN)
+			if err != nil {
+				return err
+			}
+			out.Tasks = append(out.Tasks, task{RunID: t.RunID, Slot: t.FromSlot, To: string(to), Body: engine.SelfTestBody(t.RunID)})
+		}
+		return nil
+	})
+	if err != nil {
+		httpx.Internal(w, r, h.Log, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, out)
 }

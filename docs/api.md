@@ -1,0 +1,143 @@
+# Client API
+
+Base URL: your API address, for example `https://api.example.com`. All requests and responses are JSON. Every request needs your API key:
+
+```
+Authorization: Bearer lmk_xxxxxxxx_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+```
+
+Keep the key secret. If it leaks, ask us to revoke it; a new one is issued at once. Requests are limited to 120 a minute per key (HTTP 429 with `Retry-After` beyond that). Errors look like `{"error": "what went wrong"}`.
+
+## Getting started
+
+1. `GET /v1/me` shows your account and whether you have accepted the current terms of use.
+2. Read the terms of use, then accept them: `POST /v1/terms/accept` with `{"version": "<current_terms_version from /v1/me>", "accepted_by": "Your Name"}`. Test plans cannot be created or enabled until you do.
+3. Set where alerts go: `PUT /v1/settings/alert-email` and/or `PUT /v1/settings/webhook`.
+4. Create a test plan: `POST /v1/plans`.
+
+## Test plans
+
+A plan says how to trigger a test message to one of our phones, which networks to test, and how often.
+
+```json
+POST /v1/plans
+{
+  "name": "Login OTP",
+  "trigger_kind": "http",
+  "trigger": {
+    "url": "https://api.yourcompany.com/otp/send",
+    "method": "POST",
+    "content_type": "application/json",
+    "body_template": "{\"phone\": \"{{phone}}\", \"reference\": \"{{run_id}}\"}",
+    "auth_header": "X-Api-Key",
+    "message_id_field": "message_id"
+  },
+  "trigger_secret": "your-endpoint-api-key",
+  "sender_pattern": "YOURBRAND",
+  "code_pattern": "",
+  "networks": ["safaricom", "airtel", "telkom"],
+  "interval_seconds": 300,
+  "late_after_seconds": 30,
+  "timeout_seconds": 300
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `trigger_kind` | `http`: we call your endpoint to send the message. `manual`: you send messages yourself; each run waits for one. |
+| `trigger.url` | Public https address (port 443 or 8443). May contain `{{phone}}` and `{{run_id}}`. Private and internal addresses are refused. |
+| `trigger.body_template` | Request body; `{{phone}}` becomes our test number in +254 form and `{{run_id}}` the test's ID. Values are escaped for JSON or form bodies automatically. |
+| `trigger.auth_header` | Header that carries `trigger_secret` (for example `Authorization` or `X-Api-Key`). |
+| `trigger.message_id_field` | Optional top-level JSON field in your response holding your own message ID; it is shown with each result. |
+| `trigger_secret` | Sent in `auth_header`. Stored encrypted and never shown again. Leave it out on update to keep it; send `""` to remove it. |
+| `sender_pattern` | The sender ID your message comes from, for example `YOURBRAND`. Empty accepts any sender. |
+| `code_pattern` | Optional regular expression for the code. Empty means any 4 to 8 digit code. Use a capture group if the code is part of a longer match. |
+| `networks` | Any of `safaricom`, `airtel`, `telkom`. Each run tests one message per network. |
+| `interval_seconds` | How often to test (60 to 86400). |
+| `late_after_seconds` | Delivered after this many seconds counts as late. |
+| `timeout_seconds` | Not delivered within this many seconds counts as missing (30 to 3600). |
+
+**Each test message must be different.** The same text from the same sender within 10 minutes is treated as one message delivered twice. Real one-time codes are different every time; for fixed texts, include `{{run_id}}` or a counter.
+
+Other plan calls: `GET /v1/plans`, `GET /v1/plans/{id}`, `PUT /v1/plans/{id}` (full replacement, same body as create, plus `"enabled": false` to pause), `DELETE /v1/plans/{id}`.
+
+## Results
+
+`GET /v1/runs?plan_id=&before=&limit=` lists test runs, newest first (`limit` 1 to 500, default 100; page with `before` set to the oldest `created_at` you have).
+
+| `status` | Meaning |
+|---|---|
+| `queued`, `sending`, `sent` | In progress |
+| `delivered` | Arrived within `late_after_seconds`; `delay_ms` is the delivery time |
+| `late` | Arrived, but slowly |
+| `missing` | Did not arrive in time |
+| `failed` | Your endpoint returned an error or its address is not allowed |
+
+`classification` explains a failure:
+
+| Value | Meaning |
+|---|---|
+| `ok` | Delivered on time |
+| `client` | Your side: your endpoint failed, or your message did not arrive while our own test messages on the same network did |
+| `network` | The mobile network: our own test messages failed too |
+| `probe` | Our phone had a problem; the result is not counted against you |
+| `unknown` | Not enough evidence to say; never alerts you |
+
+`classification_detail` shows the evidence behind each decision.
+
+`GET /v1/incidents?before=&limit=` lists incidents. An incident opens after 3 failures in a row that are classified `client` on one plan and network, and closes after 2 successes.
+
+`GET /v1/usage?month=2026-12` shows test runs (and hosted SMS, for testing platforms) per day, with totals.
+
+## Alerts
+
+- `PUT /v1/settings/alert-email` with `{"email": "noc@yourcompany.com"}` (or `""` to stop email alerts).
+- `PUT /v1/settings/webhook` with `{"url": "https://hooks.yourcompany.com/lastmile"}` returns a `signing_secret` **once**. Setting the webhook again issues a new secret. `DELETE /v1/settings/webhook` stops webhooks.
+- `GET /v1/webhook-deliveries` shows recent deliveries and errors.
+
+Webhooks are `POST` requests with a JSON body:
+
+```json
+{"event": "incident.opened",
+ "incident": {"id": "…", "plan_id": "…", "plan_name": "Login OTP", "network": "safaricom",
+              "cause": "3 tests in a row failed on safaricom: …", "started_at": "2026-12-18T10:04:00Z"}}
+```
+
+Events: `incident.opened`, `incident.closed`, and for testing platforms `sms.received`. Failed deliveries are retried with growing gaps for about 3 hours. Answer with any 2xx status within 10 seconds.
+
+Deliveries can arrive out of order (they are sent in parallel and retried independently). Use the times in the body, not arrival order: for example, an `incident.opened` that already has `ended_at` may arrive after its `incident.closed`.
+
+### Verifying webhooks
+
+Every webhook has a header `X-Lastmile-Signature: t=<unix seconds>,v1=<hex>`, where `v1` is HMAC-SHA256 of `<t>.<raw body>` using your signing secret. Check it before trusting the body, and reject timestamps more than 5 minutes old:
+
+```python
+import hmac, hashlib, time
+
+def verify(secret: str, header: str, body: bytes) -> bool:
+    try:
+        parts = dict(p.split("=", 1) for p in header.split(","))
+    except ValueError:
+        return False
+    t, sig = parts.get("t", ""), parts.get("v1", "")
+    if not t.isdigit() or abs(time.time() - int(t)) > 300:
+        return False
+    expected = hmac.new(secret.encode(), f"{t}.".encode() + body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, sig)
+```
+
+Each delivery also carries `X-Lastmile-Event` and `X-Lastmile-Delivery` (unique ID: use it to ignore repeats).
+
+## Number hosting (testing platforms)
+
+If we lend you numbers, `GET /v1/hosting/numbers` lists them. Every SMS that arrives on a lent number is sent to the webhook set up for it:
+
+```json
+{"event": "sms.received", "message_id": "…", "number": "+254733000000",
+ "sender": "YOURSENDER", "body": "Test 12345", "received_at": "2026-12-18T10:04:05+03:00",
+ "duplicate": false}
+```
+
+`duplicate` is true when the same text from the same sender already arrived on that number within 10 minutes (often a network delivering twice). An SMS goes to the platform the number was lent to **when it arrived**, even if our phone uploads it later.
+
+We do not keep the text once it is delivered.
