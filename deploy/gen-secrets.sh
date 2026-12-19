@@ -25,6 +25,8 @@ printf 'postgres://lastmile_owner:%s@postgres:5432/lastmile?sslmode=disable\n' "
 printf 'postgres://lastmile_app:%s@postgres:5432/lastmile?sslmode=disable\n' "$app_pw" > "$dir/database_url"
 openssl rand -base64 32 > "$dir/data_key"
 : > "$dir/smtp_password"
+rand > "$dir/grafana_admin_password"
+: > "$dir/alertmanager_smtp_password"
 
 # Readable inside the containers (non-root UIDs); the 700 directory keeps
 # other host users out.
