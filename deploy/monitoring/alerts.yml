@@ -1,0 +1,141 @@
+groups:
+  - name: lastmile-service
+    rules:
+      - alert: LastmileDown
+        expr: up{job="lastmile"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: lastmile metrics endpoint is unreachable
+          description: Prometheus cannot scrape lastmile:9090. The server or its container is down.
+
+      - alert: LastmileMetricsAbsent
+        expr: absent(up{job="lastmile"})
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: No lastmile target is being scraped
+
+      - alert: WorkerErrors
+        expr: sum by (worker) (increase(lastmile_worker_runs_total{result="error"}[10m])) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Worker {{ $labels.worker }} is failing"
+          description: "{{ $value | humanize }} failed runs in the last 10 minutes. Check the lastmile logs."
+
+      - alert: WorkerStalled
+        expr: sum by (worker) (increase(lastmile_worker_runs_total{result="ok", worker!="retention"}[10m])) == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Worker {{ $labels.worker }} has made no progress for 15 minutes"
+
+      - alert: RetentionStalled
+        expr: sum(increase(lastmile_worker_runs_total{result="ok", worker="retention"}[3h])) == 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: Retention has not completed a run in 3 hours
+          description: Message text clearing and old-data deletion are behind. The privacy promise depends on this job.
+
+      - alert: ApiServerErrors
+        expr: |
+          sum(rate(lastmile_api_requests_total{status="5xx"}[5m]))
+            / clamp_min(sum(rate(lastmile_api_requests_total[5m])), 1e-9) > 0.05
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: More than 5% of client API requests are failing
+
+  - name: lastmile-probes
+    rules:
+      - alert: NoHealthyProbes
+        expr: lastmile_probes_healthy == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: No probe phone has sent a recent heartbeat
+          description: Tests cannot run. Check the phones, their power and their connection.
+
+      - alert: ProbeSilent
+        expr: lastmile_probe_last_heartbeat_seconds > 300
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Probe {{ $labels.probe }} has been silent for over 5 minutes"
+
+      - alert: ProbeBatteryLow
+        expr: lastmile_probe_battery_percent < 20
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Probe {{ $labels.probe }} battery at {{ $value }}%"
+
+      - alert: ProbeWeakSignal
+        expr: lastmile_probe_signal_dbm < -110
+        for: 30m
+        labels:
+          severity: info
+        annotations:
+          summary: "Probe {{ $labels.probe }} signal is weak ({{ $value }} dBm)"
+
+      - alert: NoSimForSchedule
+        expr: sum by (network) (increase(lastmile_schedule_no_sim_total[15m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Runs skipped on {{ $labels.network }}: no healthy SIM available"
+
+      - alert: IngestErrors
+        expr: sum(increase(lastmile_probe_events_total{result="error"}[10m])) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: Probe events are failing to store
+
+  - name: lastmile-delivery
+    rules:
+      - alert: SelfTestDelaySlow
+        expr: |
+          histogram_quantile(0.9,
+            sum by (le, network) (rate(lastmile_delivery_delay_seconds_bucket{kind="self"}[30m]))) > 60
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Self-test p90 delay on {{ $labels.network }} is above 60 seconds"
+
+      - alert: NetworkIncidentOpened
+        expr: sum(increase(lastmile_incidents_total{scope="network", event="opened"}[15m])) > 0
+        labels:
+          severity: info
+        annotations:
+          summary: The engine opened a network incident
+
+  - name: lastmile-notifications
+    rules:
+      - alert: WebhookDeliveriesFailing
+        expr: sum(increase(lastmile_webhook_deliveries_total{result="failed"}[1h])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: Webhook deliveries were given up after all retries
+
+      - alert: EmailDeliveriesFailing
+        expr: sum(increase(lastmile_emails_total{result="failed"}[1h])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: Alert emails were given up after all retries
