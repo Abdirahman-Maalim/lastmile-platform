@@ -15,7 +15,11 @@ DRILL=lastmile_restore_drill
 compose() { docker compose -f compose.yaml "$@"; }
 psql_c() { compose exec -T postgres psql -U postgres -v ON_ERROR_STOP=1 -qtA "$@"; }
 
-dump="${1:-$(ls -1t "$BACKUP_DIR"/lastmile-*.dump 2>/dev/null | head -1)}"
+newest() {
+  find "$BACKUP_DIR" -maxdepth 1 -name 'lastmile-*.dump' -printf '%T@ %p\n' 2>/dev/null |
+    sort -n | tail -1 | cut -d' ' -f2-
+}
+dump="${1:-$(newest)}"
 [ -n "$dump" ] && [ -f "$dump" ] || { echo "no dump found in $BACKUP_DIR" >&2; exit 1; }
 echo "dump: $dump"
 start=$(date +%s)
