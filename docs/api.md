@@ -35,6 +35,7 @@ POST /v1/plans
   "trigger_secret": "your-endpoint-api-key",
   "sender_pattern": "YOURBRAND",
   "code_pattern": "",
+  "expected_text": "Your YOURBRAND code is {code}. Do not share it.",
   "networks": ["safaricom", "airtel", "telkom"],
   "interval_seconds": 300,
   "late_after_seconds": 30,
@@ -51,6 +52,7 @@ POST /v1/plans
 | `trigger.message_id_field` | Optional top-level JSON field in your response holding your own message ID; it is shown with each result. |
 | `trigger_secret` | Sent in `auth_header`. Stored encrypted and never shown again. Leave it out on update to keep it; send `""` to remove it. |
 | `sender_pattern` | The sender ID your message comes from, for example `YOURBRAND`. Empty accepts any sender. |
+| `expected_text` | Optional. The exact text your message should arrive with, with `{code}` where the code goes, for example `Your YOURBRAND code is {code}. Do not share it.` Each delivered test then reports whether the text arrived unchanged. With a `sender_pattern` set, a message that matches this text exactly but comes from another sender ID still counts as delivered, flagged as `sender_changed`. Up to 500 characters; letter case counts, extra spaces and line breaks do not. `{code}` stands for one word, or two split by a space (`482 913`). |
 | `code_pattern` | Optional regular expression for the code. Empty means any 4 to 8 digit code. Use a capture group if the code is part of a longer match. |
 | `networks` | Any of `safaricom`, `airtel`, `telkom`. Each run tests one message per network. |
 | `interval_seconds` | How often to test (60 to 86400). |
@@ -84,6 +86,16 @@ Other plan calls: `GET /v1/plans`, `GET /v1/plans/{id}`, `PUT /v1/plans/{id}` (f
 | `unknown` | Not enough evidence to say; never alerts you |
 
 `classification_detail` shows the evidence behind each decision.
+
+Delivered and late runs also show what the phone received:
+
+| Field | Meaning |
+|---|---|
+| `received_sender` | The sender ID shown on the phone |
+| `sender_changed` | `true` if it differed from your `sender_pattern`. Left out when the plan has no `sender_pattern`. |
+| `text_changed` | `true` if the text differed from your `expected_text` (a cut-off message, words changed, something added). Left out when the plan has no `expected_text`. |
+
+We keep these results, never the message text itself. The monthly report counts changed senders and texts per plan and network.
 
 `GET /v1/incidents?before=&limit=` lists incidents. An incident opens after 3 failures in a row that are classified `client` on one plan and network, and closes after 2 successes.
 

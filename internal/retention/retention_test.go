@@ -85,6 +85,64 @@ func (f *fixture) run(t *testing.T, at time.Time, status, class string, delayMS 
 		sent_at = scheduled_at, classification_inputs = '{}' WHERE id = $1`, id, status, class, delay)
 }
 
+func TestReportCountsChangedMessages(t *testing.T) {
+	f := setup(t)
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	day := now.AddDate(0, 0, -2)
+	f.run(t, day, "delivered", "ok", 2000)
+	f.run(t, day.Add(time.Minute), "delivered", "ok", 3000)
+	f.run(t, day.Add(2*time.Minute), "late", "client", 40000)
+	f.raw.Exec(`UPDATE test_runs SET sender_changed = false, text_changed = false`)
+	f.raw.Exec(`UPDATE test_runs SET sender_changed = true WHERE delay_ms = 3000`)
+	f.raw.Exec(`UPDATE test_runs SET text_changed = true WHERE delay_ms = 40000`)
+
+	j := retention.New(f.db, slog.New(slog.NewTextHandler(io.Discard, nil)), metrics.New(), retention.Settings{RawDays: 90})
+	j.Now = func() time.Time { return now }
+	if err := j.Run(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	r, err := report.Build(f.ctx, f.db, f.client, day.Format("2006-01"), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var text, html bytes.Buffer
+	if err := r.Text(&text); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.HTML(&html); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(text.String(), "sender ID changed 1, text changed 1") {
+		t.Errorf("text report lacks the content changes:\n%s", text.String())
+	}
+	if !strings.Contains(html.String(), "Messages that arrived changed") {
+		t.Error("html report lacks the content changes")
+	}
+}
+
+func TestReportHidesContentSectionWithoutChanges(t *testing.T) {
+	f := setup(t)
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	day := now.AddDate(0, 0, -2)
+	f.run(t, day, "delivered", "ok", 2000)
+	j := retention.New(f.db, slog.New(slog.NewTextHandler(io.Discard, nil)), metrics.New(), retention.Settings{RawDays: 90})
+	j.Now = func() time.Time { return now }
+	if err := j.Run(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	r, err := report.Build(f.ctx, f.db, f.client, day.Format("2006-01"), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var html bytes.Buffer
+	if err := r.HTML(&html); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(html.String(), "Messages that arrived changed") {
+		t.Error("content section shown with nothing changed")
+	}
+}
+
 func TestRetentionSummarisesThenDeletes(t *testing.T) {
 	f := setup(t)
 	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)

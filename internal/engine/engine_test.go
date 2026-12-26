@@ -109,6 +109,15 @@ func newWorld(t *testing.T) *world {
 			w.receive(w.byNum[req.MSISDN], "BANKX", "Your login code is 111111", w.clock())
 		case "late":
 			w.receive(w.byNum[req.MSISDN], "BANKX", "Your login code is "+otp(), w.clock().Add(45*time.Second))
+		case "new_sender":
+			// A route on the way replaced the sender ID with a number.
+			w.receive(w.byNum[req.MSISDN], "+447700900123", "Your login code is "+otp(), w.clock())
+		case "new_text":
+			// A route on the way added its own advert to the text.
+			w.receive(w.byNum[req.MSISDN], "BANKX", "Your login code is "+otp()+" Win big at promo.example", w.clock())
+		case "stranger":
+			// Someone else's message, from another sender, with another text.
+			w.receive(w.byNum[req.MSISDN], "SHOPY", "Your order code is "+otp(), w.clock())
 		}
 		_, _ = rw.Write([]byte(`{"message_id":"gw-1"}`))
 	}))
@@ -323,6 +332,77 @@ func TestLateDelivery(t *testing.T) {
 	w.cycle(true, "safaricom", "airtel")
 	if r := w.clientRuns()[0]; r.Status != store.RunLate || r.Classification == "" {
 		t.Fatalf("got %s / %s, want late and classified", r.Status, r.Classification)
+	}
+}
+
+func (w *world) expectText(text string) {
+	w.raw.Exec(`UPDATE test_plans SET expected_text = $2 WHERE id = $1`, w.plan, text)
+}
+
+func TestContentCheckOffByDefault(t *testing.T) {
+	w := newWorld(t)
+	w.cycle(true, "safaricom", "airtel")
+	r := w.clientRuns()[0]
+	// The plan names a sender, so the sender is checked; it gives no text.
+	if r.Status != store.RunDelivered || r.ReceivedSender != "BANKX" || r.SenderChanged == nil || *r.SenderChanged || r.TextChanged != nil {
+		t.Fatalf("run: %s, sender %q, sender changed %v, text changed %v", r.Status, r.ReceivedSender, r.SenderChanged, r.TextChanged)
+	}
+}
+
+func TestUnchangedMessagePassesBothChecks(t *testing.T) {
+	w := newWorld(t)
+	w.expectText("Your login code is {code}")
+	w.cycle(true, "safaricom", "airtel")
+	r := w.clientRuns()[0]
+	if r.Status != store.RunDelivered || r.SenderChanged == nil || *r.SenderChanged || r.TextChanged == nil || *r.TextChanged {
+		t.Fatalf("run: %s, sender changed %v, text changed %v", r.Status, r.SenderChanged, r.TextChanged)
+	}
+}
+
+func TestChangedSenderIsDeliveredAndFlagged(t *testing.T) {
+	w := newWorld(t)
+	w.expectText("Your login code is {code}")
+	w.setMode("new_sender")
+	w.cycle(true, "safaricom", "airtel")
+	r := w.clientRuns()[0]
+	if r.Status != store.RunDelivered || r.ReceivedSender != "447700900123" ||
+		r.SenderChanged == nil || !*r.SenderChanged || r.TextChanged == nil || *r.TextChanged {
+		t.Fatalf("run: %s, sender %q, sender changed %v, text changed %v", r.Status, r.ReceivedSender, r.SenderChanged, r.TextChanged)
+	}
+	if n := w.raw.Count(`SELECT count(*) FROM messages WHERE body IS NOT NULL`); n != 0 {
+		t.Errorf("%d message bodies kept after matching", n)
+	}
+}
+
+func TestChangedSenderWithoutExpectedTextIsMissing(t *testing.T) {
+	// Without an expected text nothing ties a message from an unknown sender
+	// to this client, so it is not claimed.
+	w := newWorld(t)
+	w.setMode("new_sender")
+	w.cycle(true, "safaricom", "airtel")
+	if r := w.clientRuns()[0]; r.Status != store.RunMissing {
+		t.Fatalf("got %s, want missing", r.Status)
+	}
+}
+
+func TestChangedTextIsFlagged(t *testing.T) {
+	w := newWorld(t)
+	w.expectText("Your login code is {code}")
+	w.setMode("new_text")
+	w.cycle(true, "safaricom", "airtel")
+	r := w.clientRuns()[0]
+	if r.Status != store.RunDelivered || r.SenderChanged == nil || *r.SenderChanged || r.TextChanged == nil || !*r.TextChanged {
+		t.Fatalf("run: %s, sender changed %v, text changed %v", r.Status, r.SenderChanged, r.TextChanged)
+	}
+}
+
+func TestAStrangersMessageIsNeverClaimed(t *testing.T) {
+	w := newWorld(t)
+	w.expectText("Your login code is {code}")
+	w.setMode("stranger")
+	w.cycle(true, "safaricom", "airtel")
+	if r := w.clientRuns()[0]; r.Status != store.RunMissing {
+		t.Fatalf("got %s, want missing", r.Status)
 	}
 }
 

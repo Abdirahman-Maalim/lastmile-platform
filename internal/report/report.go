@@ -32,6 +32,20 @@ type Row struct {
 	Delivered, Late, Missing, Failed int
 	MedianDailyP50MS                 *int64 // the median of the days' median delays (arrived messages only)
 	WorstDailyP95MS                  *int64 // the slowest day's 95th percentile
+	// Arrived messages whose sender ID or text differed from what the plan
+	// expects (counted only for plans that give a sender or an expected text).
+	SenderChanged, TextChanged int
+}
+
+// ContentChanges returns the rows where a sender ID or text was changed.
+func (r Report) ContentChanges() []Row {
+	var out []Row
+	for _, row := range r.Rows {
+		if row.SenderChanged > 0 || row.TextChanged > 0 {
+			out = append(out, row)
+		}
+	}
+	return out
 }
 
 // Rate returns part as a percentage of the row's tests.
@@ -136,6 +150,8 @@ func summarise(days []store.DayStats) []Row {
 		r.Late += d.Late
 		r.Missing += d.Missing
 		r.Failed += d.Failed
+		r.SenderChanged += d.SenderChanged
+		r.TextChanged += d.TextChanged
 		if d.P50DelayMS != nil {
 			p50s[k] = append(p50s[k], *d.P50DelayMS)
 		}
@@ -179,6 +195,12 @@ func (r Report) Text(w io.Writer) error {
 		fmt.Fprintf(&b, "  median daily delay %s, slowest day's 95th percentile %s (messages that arrived)\n",
 			seconds(row.MedianDailyP50MS), seconds(row.WorstDailyP95MS))
 	}
+	if changes := r.ContentChanges(); len(changes) > 0 {
+		b.WriteString("\nMessages that arrived changed:\n")
+		for _, row := range changes {
+			fmt.Fprintf(&b, "  %s on %s: sender ID changed %d, text changed %d\n", row.Plan, row.Network, row.SenderChanged, row.TextChanged)
+		}
+	}
 	fmt.Fprintf(&b, "\nIncidents: %d\n", len(r.Incidents))
 	for _, i := range r.Incidents {
 		fmt.Fprintf(&b, "  %s  %s on %s  (%s)  %s\n", i.Started.Format("2 Jan 15:04"), i.Plan, i.Network, i.Duration(), i.Cause)
@@ -206,6 +228,11 @@ td.num{text-align:right;font-variant-numeric:tabular-nums}.note{color:#555;font-
 {{if .Rows}}<table><thead><tr><th>Plan</th><th>Network</th><th>Tests</th><th>On time</th><th>Late</th><th>Missing</th><th>Failed to send</th><th>Median daily delay</th><th>Slowest day p95</th></tr></thead><tbody>
 {{range .Rows}}<tr><td>{{.Plan}}</td><td>{{.Network}}</td><td class="num">{{.Tests}}</td><td class="num">{{.Rate .Delivered}}</td><td class="num">{{.Rate .Late}}</td><td class="num">{{.Rate .Missing}}</td><td class="num">{{.Rate .Failed}}</td><td class="num">{{seconds .MedianDailyP50MS}}</td><td class="num">{{seconds .WorstDailyP95MS}}</td></tr>
 {{end}}</tbody></table>{{else}}<p>No tests in this month.</p>{{end}}
+{{with .ContentChanges}}<h2>Messages that arrived changed</h2>
+<p>These messages reached the phone, but with a different sender ID or wording from the one your plan expects.</p>
+<table><thead><tr><th>Plan</th><th>Network</th><th>Sender ID changed</th><th>Text changed</th></tr></thead><tbody>
+{{range .}}<tr><td>{{.Plan}}</td><td>{{.Network}}</td><td class="num">{{.SenderChanged}}</td><td class="num">{{.TextChanged}}</td></tr>
+{{end}}</tbody></table>{{end}}
 <h2>Incidents ({{len .Incidents}})</h2>
 {{if .Incidents}}<table><thead><tr><th>Started</th><th>Plan</th><th>Network</th><th>Duration</th><th>Cause</th></tr></thead><tbody>
 {{range .Incidents}}<tr><td>{{.Started.Format "2 Jan 15:04"}}</td><td>{{.Plan}}</td><td>{{.Network}}</td><td>{{.Duration}}</td><td>{{.Cause}}</td></tr>

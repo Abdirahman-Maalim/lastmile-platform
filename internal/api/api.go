@@ -320,6 +320,7 @@ type planRequest struct {
 	TriggerSecret    *string             `json:"trigger_secret"` // write-only; "" removes it
 	SenderPattern    string              `json:"sender_pattern"`
 	CodePattern      string              `json:"code_pattern"`
+	ExpectedText     string              `json:"expected_text"`
 	Networks         []string            `json:"networks"`
 	IntervalSeconds  int                 `json:"interval_seconds"`
 	LateAfterSeconds int                 `json:"late_after_seconds"`
@@ -336,6 +337,7 @@ func (h *Handler) toInput(req planRequest) (store.PlanInput, error) {
 		TriggerKind:      req.TriggerKind,
 		SenderPattern:    strings.TrimSpace(req.SenderPattern),
 		CodePattern:      req.CodePattern,
+		ExpectedText:     strings.TrimSpace(req.ExpectedText),
 		IntervalSeconds:  req.IntervalSeconds,
 		LateAfterSeconds: req.LateAfterSeconds,
 		TimeoutSeconds:   req.TimeoutSeconds,
@@ -379,6 +381,10 @@ func (h *Handler) toInput(req planRequest) (store.PlanInput, error) {
 	}
 	if len(in.SenderPattern) > 64 || hasControl(in.SenderPattern) {
 		return in, badRequest("sender_pattern must be at most 64 characters")
+	}
+	if utf8.RuneCountInString(in.ExpectedText) > sms.MaxExpectedTextLength || !utf8.ValidString(in.ExpectedText) ||
+		hasControlExceptNewline(in.ExpectedText) {
+		return in, badRequest("expected_text must be at most 500 characters of text")
 	}
 	if _, err := sms.CompilePattern(in.CodePattern); err != nil {
 		return in, badRequest("code_pattern is not a valid regular expression of at most 200 characters")
@@ -629,6 +635,17 @@ func (h *Handler) hostedNumbers(w http.ResponseWriter, r *http.Request, c caller
 func hasControl(s string) bool {
 	for _, r := range s {
 		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+// hasControlExceptNewline is hasControl for multi-line text: line breaks
+// and tabs are allowed.
+func hasControlExceptNewline(s string) bool {
+	for _, r := range s {
+		if (r < 0x20 && r != '\n' && r != '\r' && r != '\t') || r == 0x7f {
 			return true
 		}
 	}

@@ -24,6 +24,7 @@ import (
 	"log/slog"
 	"math/big"
 	"net/http"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -108,6 +109,7 @@ type Engine struct {
 	noSIM     *metrics.Counter
 	delay     *metrics.Histogram
 	classes   *metrics.Counter
+	content   *metrics.Counter
 	incidents *metrics.Counter
 	probesUp  *metrics.Gauge
 	probeBatt *metrics.Gauge
@@ -133,6 +135,7 @@ func New(db *store.DB, keys *secure.Keys, log *slog.Logger, reg *metrics.Registr
 		noSIM:     reg.NewCounter("lastmile_schedule_no_sim_total", "Runs not scheduled because no healthy SIM was available.", "network"),
 		delay:     reg.NewHistogram("lastmile_delivery_delay_seconds", "Delivery delay of matched test messages.", []float64{1, 2, 5, 10, 20, 30, 60, 120, 300}, "network", "kind"),
 		classes:   reg.NewCounter("lastmile_classifications_total", "Classified runs by class.", "class", "kind"),
+		content:   reg.NewCounter("lastmile_content_checks_total", "Content checks on delivered client messages, by check (sender, text) and result (ok, changed).", "check", "result", "network"),
 		incidents: reg.NewCounter("lastmile_incidents_total", "Incidents opened and closed.", "scope", "event"),
 		probesUp:  reg.NewGauge("lastmile_probes_healthy", "Active probes with a recent heartbeat."),
 		probeBatt: reg.NewGauge("lastmile_probe_battery_percent", "Latest battery level per probe.", "probe"),
@@ -355,7 +358,6 @@ func (e *Engine) matchOne(ctx context.Context, tx *store.SystemTx, w store.Waiti
 		return err
 	}
 
-	var accept func(c store.Candidate) bool
 	if w.Kind == "self" {
 		// Our own self-test: from our sending SIM, carrying the run's token.
 		raw, err := e.Keys.Decrypt(w.FromMSISDNEnc, store.PurposeMSISDN)
@@ -364,41 +366,83 @@ func (e *Engine) matchOne(ctx context.Context, tx *store.SystemTx, w store.Waiti
 		}
 		sender := sms.NormalizeSender(string(raw))
 		token := SelfTestToken(w.RunID)
-		accept = func(c store.Candidate) bool { return c.Sender == sender && strings.Contains(c.Body, token) }
-	} else {
-		re, err := sms.CompilePattern(w.CodePattern)
-		if err != nil {
-			e.Log.WarnContext(ctx, "invalid code pattern on plan; using the default", "run", w.RunID)
-			re, _ = sms.CompilePattern("")
-		}
-		accept = func(c store.Candidate) bool {
-			// Never count an SMS from one of our own phones (a self-test)
-			// as a client's message.
-			if fleet[string(e.Keys.LookupHash(c.Sender))] || strings.HasPrefix(c.Body, selfTestPrefix) {
-				return false
+		for _, c := range cands {
+			if c.Sender == sender && strings.Contains(c.Body, token) {
+				return e.match(ctx, tx, w, c, store.ContentCheck{})
 			}
-			return sms.SenderMatches(w.SenderPattern, c.Sender) && sms.FindCode(re, c.Body) != ""
 		}
-	}
-
-	for _, c := range cands {
-		if !accept(c) {
-			continue
-		}
-		delay := c.ReceivedAt.Sub(w.SentAt)
-		if delay < 0 {
-			delay = 0 // within clock skew
-		}
-		status := store.RunDelivered
-		if delay > time.Duration(w.LateAfterSeconds)*time.Second {
-			status = store.RunLate
-		}
-		if err := tx.MatchRun(ctx, w.RunID, c.MessageID, status, c.ReceivedAt, delay.Milliseconds()); err != nil {
-			return err
-		}
-		e.delay.Observe(delay.Seconds(), w.Network, w.Kind)
 		return nil
 	}
+
+	re, err := sms.CompilePattern(w.CodePattern)
+	if err != nil {
+		e.Log.WarnContext(ctx, "invalid code pattern on plan; using the default", "run", w.RunID)
+		re, _ = sms.CompilePattern("")
+	}
+	text := sms.CompileExpectedText(w.ExpectedText)
+	ours := func(c store.Candidate) bool {
+		// Never count an SMS from one of our own phones (a self-test) as a
+		// client's message.
+		return fleet[string(e.Keys.LookupHash(c.Sender))] || strings.HasPrefix(c.Body, selfTestPrefix)
+	}
+
+	// The client's message: from the expected sender, carrying a code.
+	for _, c := range cands {
+		if !ours(c) && sms.SenderMatches(w.SenderPattern, c.Sender) && sms.FindCode(re, c.Body) != "" {
+			return e.match(ctx, tx, w, c, e.contentCheck(w, text, c, false))
+		}
+	}
+	// Failing that, a message under another sender ID whose wording matches
+	// the plan's expected text exactly: it arrived, but with its sender
+	// changed on the way. Without an expected text there is nothing that
+	// ties a message from an unknown sender to this client, so it is never
+	// claimed.
+	if text != nil && w.SenderPattern != "" {
+		for _, c := range cands {
+			if !ours(c) && sms.TextMatches(text, c.Body) {
+				return e.match(ctx, tx, w, c, e.contentCheck(w, text, c, true))
+			}
+		}
+	}
+	return nil
+}
+
+// contentCheck compares what the phone showed with what the plan expects.
+func (e *Engine) contentCheck(w store.WaitingRun, text *regexp.Regexp, c store.Candidate, senderChanged bool) store.ContentCheck {
+	cc := store.ContentCheck{ReceivedSender: c.Sender}
+	if w.SenderPattern != "" {
+		cc.SenderChanged = &senderChanged
+		e.content.Inc("sender", changedLabel(senderChanged), w.Network)
+	}
+	if text != nil {
+		changed := !sms.TextMatches(text, c.Body)
+		cc.TextChanged = &changed
+		e.content.Inc("text", changedLabel(changed), w.Network)
+	}
+	return cc
+}
+
+func changedLabel(changed bool) string {
+	if changed {
+		return "changed"
+	}
+	return "ok"
+}
+
+// match records a run as delivered (or late) with its message.
+func (e *Engine) match(ctx context.Context, tx *store.SystemTx, w store.WaitingRun, c store.Candidate, cc store.ContentCheck) error {
+	delay := c.ReceivedAt.Sub(w.SentAt)
+	if delay < 0 {
+		delay = 0 // within clock skew
+	}
+	status := store.RunDelivered
+	if delay > time.Duration(w.LateAfterSeconds)*time.Second {
+		status = store.RunLate
+	}
+	if err := tx.MatchRun(ctx, w.RunID, c.MessageID, status, c.ReceivedAt, delay.Milliseconds(), cc); err != nil {
+		return err
+	}
+	e.delay.Observe(delay.Seconds(), w.Network, w.Kind)
 	return nil
 }
 
