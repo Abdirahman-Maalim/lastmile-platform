@@ -120,3 +120,37 @@ func SenderMatches(pattern, sender string) bool {
 	}
 	return NormalizeSender(pattern) == sender
 }
+
+// CodePlaceholder marks where the one-time code goes in a plan's expected text.
+const CodePlaceholder = "{code}"
+
+// MaxExpectedTextLength is the longest expected text a plan may give.
+const MaxExpectedTextLength = 500
+
+// CompileExpectedText turns a plan's expected text into a matcher for the
+// whole message. {code} stands for the code: one word, or two words split by
+// a single space (as in "482 913"). Runs of whitespace count as one space
+// and leading or trailing whitespace is ignored, on both sides; everything
+// else must match exactly, letter case included. An empty text returns nil:
+// the check is off.
+func CompileExpectedText(text string) *regexp.Regexp {
+	text = collapseSpace(text)
+	if text == "" {
+		return nil
+	}
+	parts := strings.Split(text, CodePlaceholder)
+	for i, p := range parts {
+		parts[i] = regexp.QuoteMeta(p)
+	}
+	return regexp.MustCompile(`^` + strings.Join(parts, `\S+(?: \S+)?`) + `$`)
+}
+
+// TextMatches reports whether a message body matches a compiled expected
+// text. A nil matcher matches anything.
+func TextMatches(re *regexp.Regexp, body string) bool {
+	return re == nil || re.MatchString(collapseSpace(body))
+}
+
+func collapseSpace(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}

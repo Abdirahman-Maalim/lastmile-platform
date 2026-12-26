@@ -65,3 +65,39 @@ func TestFindCode(t *testing.T) {
 		t.Error("invalid pattern accepted")
 	}
 }
+
+func TestExpectedText(t *testing.T) {
+	if CompileExpectedText("  ") != nil || !TextMatches(nil, "anything") {
+		t.Fatal("an empty expected text must switch the check off")
+	}
+	re := CompileExpectedText("Your YourBank code is {code}. Do not share it.")
+	match := []string{
+		"Your YourBank code is 482913. Do not share it.",
+		"Your YourBank code is 482 913. Do not share it.",
+		"  Your YourBank code is  482913.\nDo not share it. ",
+		"Your YourBank code is AB-12. Do not share it.",
+	}
+	for _, b := range match {
+		if !TextMatches(re, b) {
+			t.Errorf("%q should match", b)
+		}
+	}
+	differ := []string{
+		"Your YourBank code is 482913.",                                // cut short
+		"Your YourBank code is 482913. Do not share it. Win KES 1000!", // text added
+		"your yourbank code is 482913. do not share it.",               // case changed
+		"Your code is 482913. Do not share it.",                        // word removed
+		"Your YourBank code is 482 913 77. Do not share it.",           // more than two words in the code slot
+		"Your YourBank code is . Do not share it.",                     // no code
+	}
+	for _, b := range differ {
+		if TextMatches(re, b) {
+			t.Errorf("%q should not match", b)
+		}
+	}
+	// Characters with a meaning in regular expressions are taken literally.
+	re = CompileExpectedText("Code (KE): {code} [valid 5 min] *")
+	if !TextMatches(re, "Code (KE): 1234 [valid 5 min] *") || TextMatches(re, "Code KE: 1234 valid 5 min ") {
+		t.Error("special characters must match literally")
+	}
+}

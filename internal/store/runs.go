@@ -35,6 +35,12 @@ type Run struct {
 	TriggerStatus        *int            `json:"trigger_status,omitempty"`
 	DeliveredAt          *time.Time      `json:"delivered_at,omitempty"`
 	DelayMS              *int64          `json:"delay_ms,omitempty"`
+	ReceivedSender       string          `json:"received_sender,omitempty"`
+	SenderChanged        *bool           `json:"sender_changed,omitempty"`
+	TextChanged          *bool           `json:"text_changed,omitempty"`
+	ReceiptStatus        string          `json:"receipt_status,omitempty"`
+	ReceiptAt            *time.Time      `json:"receipt_at,omitempty"`
+	ReceiptCheck         string          `json:"receipt_check,omitempty"`
 	Classification       string          `json:"classification,omitempty"`
 	ClassificationInputs json.RawMessage `json:"classification_detail,omitempty"`
 	Error                string          `json:"error,omitempty"`
@@ -43,6 +49,9 @@ type Run struct {
 
 const runCols = `id, plan_id, client_id, network, sim_id, status, scheduled_at, sent_at,
 	coalesce(gateway_message_id, ''), trigger_status, delivered_at, delay_ms,
+	coalesce(received_sender, ''), sender_changed, text_changed,
+	coalesce((SELECT rr.status FROM run_receipts rr WHERE rr.run_id = test_runs.id), ''),
+	(SELECT rr.reported_at FROM run_receipts rr WHERE rr.run_id = test_runs.id),
 	coalesce(classification, ''), classification_inputs, coalesce(error, ''), created_at`
 
 func scanRun(row interface{ Scan(...any) error }) (Run, error) {
@@ -50,8 +59,10 @@ func scanRun(row interface{ Scan(...any) error }) (Run, error) {
 	var inputs []byte
 	err := row.Scan(&r.ID, &r.PlanID, &r.ClientID, &r.Network, &r.SIMID, &r.Status, &r.ScheduledAt, &r.SentAt,
 		&r.GatewayMessageID, &r.TriggerStatus, &r.DeliveredAt, &r.DelayMS,
+		&r.ReceivedSender, &r.SenderChanged, &r.TextChanged, &r.ReceiptStatus, &r.ReceiptAt,
 		&r.Classification, &inputs, &r.Error, &r.CreatedAt)
 	r.ClassificationInputs = inputs
+	r.ReceiptCheck = receiptCheck(r)
 	return r, mapErr(err)
 }
 

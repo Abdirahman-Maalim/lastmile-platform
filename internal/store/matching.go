@@ -14,6 +14,7 @@ type WaitingRun struct {
 	Kind             string // "client" or "self"
 	SenderPattern    string
 	CodePattern      string
+	ExpectedText     string
 	FromMSISDNEnc    []byte // self-tests: the sending SIM's number
 	SentAt           time.Time
 	LateAfterSeconds int
@@ -24,6 +25,7 @@ type WaitingRun struct {
 func (s *SystemTx) LockWaitingRuns(ctx context.Context, limit int) ([]WaitingRun, error) {
 	rows, err := s.q.QueryContext(ctx, `
 		SELECT r.id, r.sim_id, r.network, p.kind, coalesce(p.sender_pattern, ''), coalesce(p.code_pattern, ''),
+		       coalesce(p.expected_text, ''),
 		       fs.msisdn_enc, r.sent_at, p.late_after_seconds, p.timeout_seconds
 		FROM test_runs r
 		JOIN test_plans p ON p.id = r.plan_id
@@ -39,7 +41,7 @@ func (s *SystemTx) LockWaitingRuns(ctx context.Context, limit int) ([]WaitingRun
 	var out []WaitingRun
 	for rows.Next() {
 		var w WaitingRun
-		if err := rows.Scan(&w.RunID, &w.SIMID, &w.Network, &w.Kind, &w.SenderPattern, &w.CodePattern,
+		if err := rows.Scan(&w.RunID, &w.SIMID, &w.Network, &w.Kind, &w.SenderPattern, &w.CodePattern, &w.ExpectedText,
 			&w.FromMSISDNEnc, &w.SentAt, &w.LateAfterSeconds, &w.TimeoutSeconds); err != nil {
 			return nil, err
 		}
@@ -83,12 +85,23 @@ func (s *SystemTx) LockCandidates(ctx context.Context, simID string, from, to ti
 	return out, rows.Err()
 }
 
-// MatchRun pairs a run with its message, records the delay and deletes the
-// message body: from now on only its keyed hash remains.
-func (s *SystemTx) MatchRun(ctx context.Context, runID, messageID, status string, deliveredAt time.Time, delayMS int64) error {
+// ContentCheck is what the phone showed, compared with what the plan
+// expects. A nil flag means the check is off for the plan.
+type ContentCheck struct {
+	ReceivedSender string
+	SenderChanged  *bool
+	TextChanged    *bool
+}
+
+// MatchRun pairs a run with its message, records the delay and the content
+// check, and deletes the message body: from now on only its keyed hash
+// remains.
+func (s *SystemTx) MatchRun(ctx context.Context, runID, messageID, status string, deliveredAt time.Time, delayMS int64, cc ContentCheck) error {
 	res, err := s.q.ExecContext(ctx, `
-		UPDATE test_runs SET status = $3, message_id = $2, delivered_at = $4, delay_ms = $5
-		WHERE id = $1 AND status = 'sent'`, runID, messageID, status, deliveredAt, delayMS)
+		UPDATE test_runs SET status = $3, message_id = $2, delivered_at = $4, delay_ms = $5,
+		  received_sender = $6, sender_changed = $7, text_changed = $8
+		WHERE id = $1 AND status = 'sent'`, runID, messageID, status, deliveredAt, delayMS,
+		nullString(cc.ReceivedSender), cc.SenderChanged, cc.TextChanged)
 	if err := mustAffect(res, err); err != nil {
 		return err
 	}

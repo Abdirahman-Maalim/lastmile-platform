@@ -20,6 +20,7 @@ type Plan struct {
 	HasTriggerSecret bool            `json:"has_trigger_secret"`
 	SenderPattern    string          `json:"sender_pattern,omitempty"`
 	CodePattern      string          `json:"code_pattern,omitempty"`
+	ExpectedText     string          `json:"expected_text,omitempty"`
 	Networks         []string        `json:"networks"`
 	IntervalSeconds  int             `json:"interval_seconds"`
 	LateAfterSeconds int             `json:"late_after_seconds"`
@@ -38,14 +39,14 @@ func (p Plan) TriggerSecretEnc() []byte { return p.triggerSecretEnc }
 const PurposeTriggerSecret = "plan.trigger_secret"
 
 const planCols = `id, client_id, name, kind, trigger_kind, trigger_config, trigger_secret_enc,
-	coalesce(sender_pattern, ''), coalesce(code_pattern, ''), networks, interval_seconds,
+	coalesce(sender_pattern, ''), coalesce(code_pattern, ''), coalesce(expected_text, ''), networks, interval_seconds,
 	late_after_seconds, timeout_seconds, enabled, next_run_at, created_at`
 
 func scanPlan(row interface{ Scan(...any) error }) (Plan, error) {
 	var p Plan
 	var cfg []byte
 	err := row.Scan(&p.ID, &p.ClientID, &p.Name, &p.Kind, &p.TriggerKind, &cfg, &p.triggerSecretEnc,
-		&p.SenderPattern, &p.CodePattern, pq.Array(&p.Networks), &p.IntervalSeconds,
+		&p.SenderPattern, &p.CodePattern, &p.ExpectedText, pq.Array(&p.Networks), &p.IntervalSeconds,
 		&p.LateAfterSeconds, &p.TimeoutSeconds, &p.Enabled, &p.NextRunAt, &p.CreatedAt)
 	p.TriggerConfig = cfg
 	p.HasTriggerSecret = len(p.triggerSecretEnc) > 0
@@ -62,6 +63,7 @@ type PlanInput struct {
 	ClearSecret      bool
 	SenderPattern    string
 	CodePattern      string
+	ExpectedText     string
 	Networks         []string
 	IntervalSeconds  int
 	LateAfterSeconds int
@@ -101,12 +103,13 @@ func (c *ClientTx) CreatePlan(ctx context.Context, currentTerms string, in PlanI
 	}
 	return scanPlan(c.q.QueryRowContext(ctx, `
 		INSERT INTO test_plans (client_id, name, trigger_kind, trigger_config, trigger_secret_enc,
-		  sender_pattern, code_pattern, networks, interval_seconds, late_after_seconds, timeout_seconds, enabled)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+		  sender_pattern, code_pattern, networks, interval_seconds, late_after_seconds, timeout_seconds, enabled,
+		  expected_text)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
 		RETURNING `+planCols,
 		c.clientID, in.Name, in.TriggerKind, cfgOrEmpty(in.TriggerConfig), in.TriggerSecretEnc,
 		nullString(in.SenderPattern), nullString(in.CodePattern), pq.Array(in.Networks),
-		in.IntervalSeconds, in.LateAfterSeconds, in.TimeoutSeconds, in.Enabled))
+		in.IntervalSeconds, in.LateAfterSeconds, in.TimeoutSeconds, in.Enabled, nullString(in.ExpectedText)))
 }
 
 // UpdatePlan replaces a plan's settings. Enabling a plan requires the
@@ -125,12 +128,12 @@ func (c *ClientTx) UpdatePlan(ctx context.Context, currentTerms, id string, in P
 		  name = $3, trigger_kind = $4, trigger_config = $5,
 		  trigger_secret_enc = CASE WHEN $13 THEN NULL WHEN $6::bytea IS NULL THEN trigger_secret_enc ELSE $6 END,
 		  sender_pattern = $7, code_pattern = $8, networks = $9, interval_seconds = $10,
-		  late_after_seconds = $11, timeout_seconds = $12, enabled = $14
+		  late_after_seconds = $11, timeout_seconds = $12, enabled = $14, expected_text = $15
 		WHERE id = $1 AND client_id = $2 AND kind = 'client'
 		RETURNING `+planCols,
 		id, c.clientID, in.Name, in.TriggerKind, cfgOrEmpty(in.TriggerConfig), in.TriggerSecretEnc,
 		nullString(in.SenderPattern), nullString(in.CodePattern), pq.Array(in.Networks),
-		in.IntervalSeconds, in.LateAfterSeconds, in.TimeoutSeconds, in.ClearSecret, in.Enabled))
+		in.IntervalSeconds, in.LateAfterSeconds, in.TimeoutSeconds, in.ClearSecret, in.Enabled, nullString(in.ExpectedText)))
 }
 
 // GetPlan returns one of the client's plans.

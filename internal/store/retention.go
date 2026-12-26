@@ -27,7 +27,8 @@ func (s *SystemTx) AggregateRunStats(ctx context.Context, from, to time.Time) (i
 	}
 	res, err := s.q.ExecContext(ctx, `
 		INSERT INTO run_stats_daily (client_id, plan_id, network, day, total, delivered, late, missing, failed,
-		                             p50_delay_ms, p95_delay_ms)
+		                             p50_delay_ms, p95_delay_ms, sender_changed, text_changed,
+		                             receipts, false_delivery, early_receipt, false_failure)
 		SELECT client_id, plan_id, network, (scheduled_at AT TIME ZONE $3)::date AS day,
 		       count(*),
 		       count(*) FILTER (WHERE status = 'delivered'),
@@ -35,8 +36,17 @@ func (s *SystemTx) AggregateRunStats(ctx context.Context, from, to time.Time) (i
 		       count(*) FILTER (WHERE status = 'missing'),
 		       count(*) FILTER (WHERE status = 'failed'),
 		       percentile_disc(0.5) WITHIN GROUP (ORDER BY delay_ms) FILTER (WHERE delay_ms IS NOT NULL),
-		       percentile_disc(0.95) WITHIN GROUP (ORDER BY delay_ms) FILTER (WHERE delay_ms IS NOT NULL)
+		       percentile_disc(0.95) WITHIN GROUP (ORDER BY delay_ms) FILTER (WHERE delay_ms IS NOT NULL),
+		       count(*) FILTER (WHERE sender_changed),
+		       count(*) FILTER (WHERE text_changed),
+		       count(*) FILTER (WHERE `+receiptCheckSQL+` IS NOT NULL),
+		       count(*) FILTER (WHERE `+receiptCheckSQL+` = 'false_delivery'),
+		       count(*) FILTER (WHERE `+receiptCheckSQL+` = 'early_receipt'),
+		       count(*) FILTER (WHERE `+receiptCheckSQL+` = 'false_failure')
 		FROM test_runs
+		LEFT JOIN LATERAL (
+		  SELECT status AS receipt_status, reported_at AS receipt_at FROM run_receipts WHERE run_id = test_runs.id
+		) rr ON true
 		WHERE scheduled_at >= ($1::timestamptz AT TIME ZONE $3)::date AT TIME ZONE $3
 		  AND scheduled_at < (($2::timestamptz AT TIME ZONE $3)::date + 1) AT TIME ZONE $3
 		  AND status IN ('delivered', 'late', 'missing', 'failed')
@@ -145,6 +155,11 @@ type DayStats struct {
 	Failed     int
 	P50DelayMS *int64
 	P95DelayMS *int64
+	// Arrived messages whose sender ID or text differed from the plan's.
+	SenderChanged int
+	TextChanged   int
+	// Delivery receipts the client forwarded, and those the phone contradicted.
+	Receipts, FalseDelivery, EarlyReceipt, FalseFailure int
 }
 
 // ClientStats returns a client's daily summaries between two dates
@@ -155,7 +170,8 @@ func (s *SystemTx) ClientStats(ctx context.Context, clientID string, from, to ti
 	}
 	rows, err := s.q.QueryContext(ctx, `
 		SELECT r.plan_id, p.name, r.network, r.day, r.total, r.delivered, r.late, r.missing, r.failed,
-		       r.p50_delay_ms, r.p95_delay_ms
+		       r.p50_delay_ms, r.p95_delay_ms, r.sender_changed, r.text_changed,
+		       r.receipts, r.false_delivery, r.early_receipt, r.false_failure
 		FROM run_stats_daily r JOIN test_plans p ON p.id = r.plan_id
 		WHERE r.client_id = $1 AND r.day BETWEEN $2::date AND $3::date
 		ORDER BY p.name, r.network, r.day`, clientID, from.Format("2006-01-02"), to.Format("2006-01-02"))
@@ -167,7 +183,8 @@ func (s *SystemTx) ClientStats(ctx context.Context, clientID string, from, to ti
 	for rows.Next() {
 		var d DayStats
 		if err := rows.Scan(&d.PlanID, &d.PlanName, &d.Network, &d.Day, &d.Total, &d.Delivered, &d.Late,
-			&d.Missing, &d.Failed, &d.P50DelayMS, &d.P95DelayMS); err != nil {
+			&d.Missing, &d.Failed, &d.P50DelayMS, &d.P95DelayMS, &d.SenderChanged, &d.TextChanged,
+			&d.Receipts, &d.FalseDelivery, &d.EarlyReceipt, &d.FalseFailure); err != nil {
 			return nil, err
 		}
 		out = append(out, d)

@@ -153,6 +153,49 @@ func TestTermsGateAndPlanLifecycle(t *testing.T) {
 	}
 }
 
+func TestPlanExpectedText(t *testing.T) {
+	e := setup(t)
+	e.accept(e.tokA)
+	p := validPlan()
+	p["expected_text"] = "  Your BANKX code is {code}.\nDo not share it.  "
+	code, plan := e.do("POST", "/v1/plans", e.tokA, p)
+	if code != http.StatusCreated || plan["expected_text"] != "Your BANKX code is {code}.\nDo not share it." {
+		t.Fatalf("create: %d %v", code, plan)
+	}
+	p["expected_text"] = ""
+	if code, plan = e.do("PUT", "/v1/plans/"+plan["id"].(string), e.tokA, p); code != 200 || plan["expected_text"] != nil {
+		t.Fatalf("clearing the expected text: %d %v", code, plan)
+	}
+}
+
+func TestReceipts(t *testing.T) {
+	e := setup(t)
+	now := time.Now().UTC().Format(time.RFC3339)
+	one := func(r map[string]any) map[string]any { return map[string]any{"receipts": []any{r}} }
+	bad := map[string]map[string]any{
+		"empty":                {"receipts": []any{}},
+		"no id":                one(map[string]any{"status": "delivered", "at": now}),
+		"both ids":             one(map[string]any{"run_id": "00000000-0000-0000-0000-000000000001", "message_id": "m1", "status": "delivered", "at": now}),
+		"interim status":       one(map[string]any{"message_id": "m1", "status": "sent", "at": now}),
+		"delivered without at": one(map[string]any{"message_id": "m1", "status": "delivered"}),
+		"far future":           one(map[string]any{"message_id": "m1", "status": "delivered", "at": "2099-01-01T00:00:00Z"}),
+		"control chars":        one(map[string]any{"message_id": "m\x001", "status": "failed"}),
+	}
+	for name, body := range bad {
+		if code, out := e.do("POST", "/v1/receipts", e.tokA, body); code != http.StatusBadRequest {
+			t.Errorf("%s: got %d %v, want 400", name, code, out)
+		}
+	}
+	// Receipts for tests this client does not have are reported back by position.
+	code, out := e.do("POST", "/v1/receipts", e.tokA, map[string]any{"receipts": []any{
+		map[string]any{"message_id": "no-such-message", "status": "DELIVRD", "at": now},
+		map[string]any{"run_id": "not-a-uuid", "status": "undelivered"},
+	}})
+	if code != 200 || out["accepted"] != float64(0) || len(out["unknown"].([]any)) != 2 {
+		t.Fatalf("unknown receipts: %d %v", code, out)
+	}
+}
+
 func TestPlanValidation(t *testing.T) {
 	e := setup(t)
 	e.accept(e.tokA)
@@ -162,19 +205,21 @@ func TestPlanValidation(t *testing.T) {
 		return p
 	}
 	cases := map[string]map[string]any{
-		"private trigger url":   mod(func(p map[string]any) { p["trigger"].(map[string]any)["url"] = "https://169.254.169.254/" }),
-		"plain http":            mod(func(p map[string]any) { p["trigger"].(map[string]any)["url"] = "http://api.client.example/" }),
-		"header injection":      mod(func(p map[string]any) { p["trigger"].(map[string]any)["auth_header"] = "X\r\nEvil" }),
-		"forbidden header":      mod(func(p map[string]any) { p["trigger"].(map[string]any)["auth_header"] = "Host" }),
-		"no networks":           mod(func(p map[string]any) { p["networks"] = []string{} }),
-		"unknown network":       mod(func(p map[string]any) { p["networks"] = []string{"vodacom"} }),
-		"too frequent":          mod(func(p map[string]any) { p["interval_seconds"] = 10 }),
-		"late after timeout":    mod(func(p map[string]any) { p["late_after_seconds"] = 400 }),
-		"bad code pattern":      mod(func(p map[string]any) { p["code_pattern"] = "(" }),
-		"self-test kind":        mod(func(p map[string]any) { p["trigger_kind"] = "probe_sms" }),
-		"http without trigger":  mod(func(p map[string]any) { delete(p, "trigger") }),
-		"unknown field":         mod(func(p map[string]any) { p["client_id"] = e.clientB }),
-		"control chars in name": mod(func(p map[string]any) { p["name"] = "a\x00b" }),
+		"private trigger url":    mod(func(p map[string]any) { p["trigger"].(map[string]any)["url"] = "https://169.254.169.254/" }),
+		"plain http":             mod(func(p map[string]any) { p["trigger"].(map[string]any)["url"] = "http://api.client.example/" }),
+		"header injection":       mod(func(p map[string]any) { p["trigger"].(map[string]any)["auth_header"] = "X\r\nEvil" }),
+		"forbidden header":       mod(func(p map[string]any) { p["trigger"].(map[string]any)["auth_header"] = "Host" }),
+		"no networks":            mod(func(p map[string]any) { p["networks"] = []string{} }),
+		"unknown network":        mod(func(p map[string]any) { p["networks"] = []string{"vodacom"} }),
+		"too frequent":           mod(func(p map[string]any) { p["interval_seconds"] = 10 }),
+		"late after timeout":     mod(func(p map[string]any) { p["late_after_seconds"] = 400 }),
+		"bad code pattern":       mod(func(p map[string]any) { p["code_pattern"] = "(" }),
+		"self-test kind":         mod(func(p map[string]any) { p["trigger_kind"] = "probe_sms" }),
+		"http without trigger":   mod(func(p map[string]any) { delete(p, "trigger") }),
+		"unknown field":          mod(func(p map[string]any) { p["client_id"] = e.clientB }),
+		"control chars in name":  mod(func(p map[string]any) { p["name"] = "a\x00b" }),
+		"expected text too long": mod(func(p map[string]any) { p["expected_text"] = strings.Repeat("a", 501) + " {code}" }),
+		"control chars in text":  mod(func(p map[string]any) { p["expected_text"] = "Code {code}\x07" }),
 	}
 	for name, body := range cases {
 		if code, out := e.do("POST", "/v1/plans", e.tokA, body); code != http.StatusBadRequest {
