@@ -18,3 +18,4 @@ probe/termux/config.env
 .vscode/
 .DS_Store
 deploy/secrets/
+deploy/backups/

@@ -54,12 +54,31 @@ What to do when something goes wrong. Commands run on the server, for example `d
 
 There is no key rotation command yet. If the key is exposed, plan a rotation: a migration that decrypts with the old key and re-encrypts with a new one (ciphertexts carry a key version byte for this). Until then, restrict who can read the server's environment.
 
-## Restore drill (do this before the first paid pilot, then every quarter)
+## Backups
 
-1. Restore the latest base backup and WAL to a fresh Postgres (for example on your laptop or a temporary server).
-2. Run `lastmile migrate` against it, then `lastmile serve` with the same `LASTMILE_DATA_KEY`.
-3. Check: `lastmile admin client list`, `lastmile admin sim list` (numbers decrypt), and that `GET /v1/me` works with a client key.
-4. Write down how long it took and anything that did not work.
+`deploy/backup.sh` takes a compressed `pg_dump` of the database, checks that it can be read back, writes a `.sha256` next to it, and keeps 14 days of dumps in `deploy/backups` (mode 700, never committed). Run it nightly from cron on the server:
+
+```
+crontab -e
+15 3 * * * /home/ubuntu/lastmile-platform/deploy/backup.sh >> /home/ubuntu/lastmile-backup.log 2>&1
+```
+
+Optional: set `BACKUP_PING_URL` (a Healthchecks check URL) in the crontab line to be warned when a nightly backup does not happen. `KEEP_DAYS` and `BACKUP_DIR` change how long and where dumps are kept.
+
+A dump on the same server does not survive losing the server: copy dumps off it (Cloudflare R2, once set up). A dump is useless for phone numbers and client secrets without the data key, so keep `deploy/secrets` backed up separately (see "The data key").
+
+Nightly dumps can lose up to a day of results. Probes resend events they buffered, but test results between the last dump and an outage are lost. Continuous WAL archiving (for example WAL-G to R2) closes that gap later.
+
+## Restore drill (before the first paid pilot, then every quarter)
+
+```
+deploy/restore-drill.sh                 # newest dump
+deploy/restore-drill.sh path/to.dump    # a given dump
+```
+
+It restores the dump into a scratch database, `lastmile_restore_drill`, on the same Postgres, shows table counts next to the live database, then runs `lastmile admin sim list` against the restored copy to prove the data key still decrypts phone numbers. It drops the scratch database at the end (`KEEP=1` keeps it). The live database is not touched.
+
+Write down the date, how long it took and anything that failed. Once a year, also restore on a different machine from the off-site copy, with secrets restored from their offline copy: that is the drill for losing the server.
 
 ## Adding SIMs, and moving to company lines
 
