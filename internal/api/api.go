@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/mail"
@@ -66,6 +67,7 @@ func (h *Handler) Routes(mux *http.ServeMux) {
 	mux.Handle("PUT /v1/plans/{id}", h.auth(h.updatePlan))
 	mux.Handle("DELETE /v1/plans/{id}", h.auth(h.deletePlan))
 	mux.Handle("GET /v1/runs", h.auth(h.listRuns))
+	mux.Handle("POST /v1/receipts", h.auth(h.postReceipts))
 	mux.Handle("GET /v1/incidents", h.auth(h.listIncidents))
 	mux.Handle("GET /v1/usage", h.auth(h.usage))
 	mux.Handle("GET /v1/hosting/numbers", h.auth(h.hostedNumbers))
@@ -561,6 +563,83 @@ func (h *Handler) listRuns(w http.ResponseWriter, r *http.Request, c caller) {
 			return err
 		}
 		httpx.WriteJSON(w, http.StatusOK, map[string]any{"runs": orEmpty(runs)})
+		return nil
+	})
+}
+
+// maxReceipts is how many receipts one POST /v1/receipts may carry.
+const maxReceipts = 100
+
+// postReceipts takes delivery receipts the client's SMS provider gave for
+// test messages, so they can be compared with what our phones saw.
+func (h *Handler) postReceipts(w http.ResponseWriter, r *http.Request, c caller) {
+	var req struct {
+		Receipts []struct {
+			RunID     string     `json:"run_id"`
+			MessageID string     `json:"message_id"`
+			Status    string     `json:"status"`
+			At        *time.Time `json:"at"`
+		} `json:"receipts"`
+	}
+	if !decode(w, r, &req) {
+		return
+	}
+	if len(req.Receipts) == 0 || len(req.Receipts) > maxReceipts {
+		httpx.WriteError(w, http.StatusBadRequest, "receipts must hold 1 to 100 receipts")
+		return
+	}
+	now := h.Now()
+	ins := make([]store.ReceiptInput, len(req.Receipts))
+	for i, rc := range req.Receipts {
+		in := store.ReceiptInput{RunID: strings.TrimSpace(rc.RunID), MessageID: strings.TrimSpace(rc.MessageID)}
+		where := fmt.Sprintf("receipts[%d]: ", i)
+		if (in.RunID == "") == (in.MessageID == "") {
+			httpx.WriteError(w, http.StatusBadRequest, where+"give exactly one of run_id and message_id")
+			return
+		}
+		if len(in.MessageID) > 200 || hasControl(in.MessageID) {
+			httpx.WriteError(w, http.StatusBadRequest, where+"message_id must be at most 200 printable characters")
+			return
+		}
+		switch strings.ToLower(strings.TrimSpace(rc.Status)) {
+		case "delivered", "delivrd":
+			in.Status = store.ReceiptDelivered
+		case "failed", "undelivered", "undeliv", "rejected", "rejectd", "expired":
+			in.Status = store.ReceiptFailed
+		default:
+			httpx.WriteError(w, http.StatusBadRequest, where+"status must be delivered or failed (send only final receipts)")
+			return
+		}
+		switch {
+		case rc.At != nil:
+			in.At = *rc.At
+		case in.Status == store.ReceiptDelivered:
+			httpx.WriteError(w, http.StatusBadRequest, where+"at is required for a delivered receipt")
+			return
+		default:
+			in.At = now
+		}
+		if in.At.After(now.Add(time.Hour)) || in.At.Before(now.AddDate(0, 0, -30)) {
+			httpx.WriteError(w, http.StatusBadRequest, where+"at must be within the last 30 days")
+			return
+		}
+		ins[i] = in
+	}
+	h.inClient(w, r, c, func(ctx context.Context, tx *store.ClientTx) error {
+		accepted := 0
+		unknown := []int{}
+		for i, in := range ins {
+			found, err := tx.RecordReceipt(ctx, in, now)
+			if err != nil {
+				return err
+			}
+			if found {
+				accepted++
+			} else {
+				unknown = append(unknown, i)
+			}
+		}
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{"accepted": accepted, "unknown": unknown})
 		return nil
 	})
 }

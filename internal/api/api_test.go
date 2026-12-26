@@ -168,6 +168,34 @@ func TestPlanExpectedText(t *testing.T) {
 	}
 }
 
+func TestReceipts(t *testing.T) {
+	e := setup(t)
+	now := time.Now().UTC().Format(time.RFC3339)
+	one := func(r map[string]any) map[string]any { return map[string]any{"receipts": []any{r}} }
+	bad := map[string]map[string]any{
+		"empty":                {"receipts": []any{}},
+		"no id":                one(map[string]any{"status": "delivered", "at": now}),
+		"both ids":             one(map[string]any{"run_id": "00000000-0000-0000-0000-000000000001", "message_id": "m1", "status": "delivered", "at": now}),
+		"interim status":       one(map[string]any{"message_id": "m1", "status": "sent", "at": now}),
+		"delivered without at": one(map[string]any{"message_id": "m1", "status": "delivered"}),
+		"far future":           one(map[string]any{"message_id": "m1", "status": "delivered", "at": "2099-01-01T00:00:00Z"}),
+		"control chars":        one(map[string]any{"message_id": "m\x001", "status": "failed"}),
+	}
+	for name, body := range bad {
+		if code, out := e.do("POST", "/v1/receipts", e.tokA, body); code != http.StatusBadRequest {
+			t.Errorf("%s: got %d %v, want 400", name, code, out)
+		}
+	}
+	// Receipts for tests this client does not have are reported back by position.
+	code, out := e.do("POST", "/v1/receipts", e.tokA, map[string]any{"receipts": []any{
+		map[string]any{"message_id": "no-such-message", "status": "DELIVRD", "at": now},
+		map[string]any{"run_id": "not-a-uuid", "status": "undelivered"},
+	}})
+	if code != 200 || out["accepted"] != float64(0) || len(out["unknown"].([]any)) != 2 {
+		t.Fatalf("unknown receipts: %d %v", code, out)
+	}
+}
+
 func TestPlanValidation(t *testing.T) {
 	e := setup(t)
 	e.accept(e.tokA)

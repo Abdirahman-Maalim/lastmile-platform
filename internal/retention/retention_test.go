@@ -120,6 +120,50 @@ func TestReportCountsChangedMessages(t *testing.T) {
 	}
 }
 
+func TestReportComparesReceipts(t *testing.T) {
+	f := setup(t)
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	day := now.AddDate(0, 0, -2)
+	f.run(t, day, "delivered", "ok", 2000)
+	f.run(t, day.Add(time.Minute), "delivered", "ok", 3000)
+	f.run(t, day.Add(2*time.Minute), "missing", "client", 0)
+	f.run(t, day.Add(3*time.Minute), "missing", "probe", 0)
+	f.raw.Exec(`UPDATE test_runs SET delivered_at = sent_at + delay_ms * interval '1 millisecond' WHERE delay_ms IS NOT NULL`)
+	// Agrees; claims delivery 5 minutes before the phone got it; claims
+	// delivery of a message that never came; a run our phone spoiled.
+	f.raw.Exec(`INSERT INTO run_receipts (run_id, client_id, status, reported_at)
+		SELECT id, client_id, 'delivered',
+		       CASE WHEN delay_ms = 2000 THEN delivered_at
+		            WHEN delay_ms = 3000 THEN delivered_at - interval '5 minutes'
+		            ELSE sent_at END
+		FROM test_runs`)
+
+	j := retention.New(f.db, slog.New(slog.NewTextHandler(io.Discard, nil)), metrics.New(), retention.Settings{RawDays: 90})
+	j.Now = func() time.Time { return now }
+	if err := j.Run(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	r, err := report.Build(f.ctx, f.db, f.client, day.Format("2006-01"), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var text, html bytes.Buffer
+	if err := r.Text(&text); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.HTML(&html); err != nil {
+		t.Fatal(err)
+	}
+	// The probe-spoiled run is not counted at all.
+	want := "3 receipts; said delivered but never arrived 1, said delivered too early 1, said failed but arrived 0"
+	if !strings.Contains(text.String(), want) {
+		t.Errorf("text report lacks %q:\n%s", want, text.String())
+	}
+	if !strings.Contains(html.String(), "Delivery receipts compared with our phones") {
+		t.Error("html report lacks the receipt section")
+	}
+}
+
 func TestReportHidesContentSectionWithoutChanges(t *testing.T) {
 	f := setup(t)
 	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)

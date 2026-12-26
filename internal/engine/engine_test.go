@@ -406,6 +406,76 @@ func TestAStrangersMessageIsNeverClaimed(t *testing.T) {
 	}
 }
 
+func (w *world) forwardReceipt(in store.ReceiptInput) bool {
+	w.t.Helper()
+	var found bool
+	w.must(w.db.ForClient(w.ctx, w.client, func(tx *store.ClientTx) error {
+		var err error
+		found, err = tx.RecordReceipt(w.ctx, in, w.clock())
+		return err
+	}))
+	return found
+}
+
+func TestReceiptThatAgreesWithThePhone(t *testing.T) {
+	w := newWorld(t)
+	w.cycle(true, "safaricom", "airtel")
+	r := w.clientRuns()[0]
+	// The client's provider reported delivery a second before our phone got it.
+	if !w.forwardReceipt(store.ReceiptInput{MessageID: "gw-1", Status: store.ReceiptDelivered, At: r.DeliveredAt.Add(-time.Second)}) {
+		t.Fatal("receipt not matched by message ID")
+	}
+	if r = w.clientRuns()[0]; r.ReceiptStatus != store.ReceiptDelivered || r.ReceiptCheck != store.ReceiptOK {
+		t.Fatalf("receipt %q, check %q", r.ReceiptStatus, r.ReceiptCheck)
+	}
+}
+
+func TestReceiptForAMessageThatNeverArrived(t *testing.T) {
+	w := newWorld(t)
+	w.setMode("silent")
+	w.cycle(true, "safaricom", "airtel")
+	r := w.clientRuns()[0]
+	if r.Status != store.RunMissing {
+		t.Fatalf("got %s, want missing", r.Status)
+	}
+	if !w.forwardReceipt(store.ReceiptInput{RunID: r.ID, Status: store.ReceiptDelivered, At: *r.SentAt}) {
+		t.Fatal("receipt not matched by run ID")
+	}
+	if r = w.clientRuns()[0]; r.ReceiptCheck != store.ReceiptFalseDelivery {
+		t.Fatalf("check %q, want false_delivery", r.ReceiptCheck)
+	}
+}
+
+func TestReceiptFromAnotherClientIsIgnored(t *testing.T) {
+	w := newWorld(t)
+	w.cycle(true, "safaricom", "airtel")
+	r := w.clientRuns()[0]
+	var other string
+	w.must(w.db.System(w.ctx, func(tx *store.SystemTx) error {
+		c, err := tx.CreateClient(w.ctx, "Other", "pilot", "")
+		other = c.ID
+		return err
+	}))
+	w.must(w.db.ForClient(w.ctx, other, func(tx *store.ClientTx) error {
+		for _, in := range []store.ReceiptInput{
+			{RunID: r.ID, Status: store.ReceiptFailed, At: w.clock()},
+			{MessageID: "gw-1", Status: store.ReceiptFailed, At: w.clock()},
+		} {
+			found, err := tx.RecordReceipt(w.ctx, in, w.clock())
+			if err != nil {
+				return err
+			}
+			if found {
+				t.Error("another client's receipt was recorded on this client's run")
+			}
+		}
+		return nil
+	}))
+	if r = w.clientRuns()[0]; r.ReceiptStatus != "" {
+		t.Fatalf("receipt %q recorded", r.ReceiptStatus)
+	}
+}
+
 func TestEndpointErrorIsTheClients(t *testing.T) {
 	w := newWorld(t)
 	w.setMode("error")

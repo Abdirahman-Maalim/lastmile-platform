@@ -97,6 +97,38 @@ Delivered and late runs also show what the phone received:
 
 We keep these results, never the message text itself. The monthly report counts changed senders and texts per plan and network.
 
+### Delivery receipts
+
+Forward the delivery receipts your SMS provider gives you for our test messages, and we compare each one with what our phone actually saw. This catches receipts that say "delivered" for messages that never arrived.
+
+`POST /v1/receipts`:
+
+```json
+{"receipts": [
+  {"message_id": "gw-1", "status": "delivered", "at": "2026-12-26T09:14:05+03:00"},
+  {"run_id": "6f1c…", "status": "failed"}
+]}
+```
+
+| Field | Meaning |
+|---|---|
+| `message_id` or `run_id` | Which test: your own message ID (the one your endpoint returned, shown as `gateway_message_id`), or our run ID. Give exactly one. |
+| `status` | The final status: `delivered` or `failed`. `DELIVRD`, `UNDELIV`, `undelivered`, `rejected` and `expired` are understood too. Don't send interim statuses such as `sent`. |
+| `at` | When the provider says it happened. Required for `delivered`. |
+
+Up to 100 receipts per request. The answer gives how many were `accepted`, and the positions of any in `unknown` (no test of yours has that ID). A later receipt for the same test replaces the earlier one.
+
+Each run then shows `receipt_status`, `receipt_at` and `receipt_check`:
+
+| `receipt_check` | Meaning |
+|---|---|
+| `ok` | The receipt agrees with our phone |
+| `false_delivery` | The receipt says delivered, but the message never reached our phone |
+| `early_receipt` | The receipt says delivered more than 30 seconds before our phone got it |
+| `false_failure` | The receipt says failed, but the message reached our phone |
+
+`receipt_check` is left out while a test is still running, and for tests our own phone spoiled. The monthly report counts each kind per plan and network.
+
 `GET /v1/incidents?before=&limit=` lists incidents. An incident opens after 3 failures in a row that are classified `client` on one plan and network, and closes after 2 successes.
 
 `GET /v1/usage?month=2026-12` shows test runs (and hosted SMS, for testing platforms) per day, with totals.
