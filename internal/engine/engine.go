@@ -61,7 +61,14 @@ type Settings struct {
 	// Consecutive client-classified failures that open an incident, and
 	// consecutive successes that close it.
 	OpenAfter, CloseAfter int
-	Batch                 int
+	// A content alert opens when at least ContentAlertAfter messages within
+	// ContentAlertWindow arrived with a changed sender ID or text on one plan
+	// and network; that plan and network then stay quiet for
+	// ContentAlertCooldown.
+	ContentAlertAfter    int
+	ContentAlertWindow   time.Duration
+	ContentAlertCooldown time.Duration
+	Batch                int
 }
 
 func (s *Settings) defaults() {
@@ -88,6 +95,11 @@ func (s *Settings) defaults() {
 	if s.CloseAfter <= 0 {
 		s.CloseAfter = 2
 	}
+	if s.ContentAlertAfter <= 0 {
+		s.ContentAlertAfter = 3
+	}
+	set(&s.ContentAlertWindow, time.Hour)
+	set(&s.ContentAlertCooldown, 6*time.Hour)
 	if s.Batch <= 0 {
 		s.Batch = 100
 	}
@@ -110,6 +122,7 @@ type Engine struct {
 	delay     *metrics.Histogram
 	classes   *metrics.Counter
 	content   *metrics.Counter
+	alerts    *metrics.Counter
 	incidents *metrics.Counter
 	probesUp  *metrics.Gauge
 	probeBatt *metrics.Gauge
@@ -135,6 +148,7 @@ func New(db *store.DB, keys *secure.Keys, log *slog.Logger, reg *metrics.Registr
 		noSIM:     reg.NewCounter("lastmile_schedule_no_sim_total", "Runs not scheduled because no healthy SIM was available.", "network"),
 		delay:     reg.NewHistogram("lastmile_delivery_delay_seconds", "Delivery delay of matched test messages.", []float64{1, 2, 5, 10, 20, 30, 60, 120, 300}, "network", "kind"),
 		classes:   reg.NewCounter("lastmile_classifications_total", "Classified runs by class.", "class", "kind"),
+		alerts:    reg.NewCounter("lastmile_quality_alerts_total", "Quality alerts opened, by kind (false_delivery, content_changed).", "kind"),
 		content:   reg.NewCounter("lastmile_content_checks_total", "Content checks on delivered client messages, by check (sender, text) and result (ok, changed).", "check", "result", "network"),
 		incidents: reg.NewCounter("lastmile_incidents_total", "Incidents opened and closed.", "scope", "event"),
 		probesUp:  reg.NewGauge("lastmile_probes_healthy", "Active probes with a recent heartbeat."),
@@ -477,11 +491,35 @@ func (e *Engine) Classify(ctx context.Context) error {
 			}
 		}
 		n, err := tx.CloseStaleIncidents(ctx, e.Now())
+		if err != nil {
+			return err
+		}
 		if n > 0 {
 			e.incidents.Add(float64(n), "any", "closed_stale")
 		}
-		return err
+		return e.raiseQualityAlerts(ctx, tx)
 	})
+}
+
+// raiseQualityAlerts opens alerts for false delivery receipts and for
+// messages that keep arriving changed.
+func (e *Engine) raiseQualityAlerts(ctx context.Context, tx *store.SystemTx) error {
+	now := e.Now()
+	n, err := tx.RaiseFalseDeliveryAlerts(ctx, now)
+	if err != nil {
+		return err
+	}
+	if n > 0 {
+		e.alerts.Add(float64(n), store.AlertFalseDelivery)
+	}
+	n, err = tx.RaiseContentAlerts(ctx, now, e.Settings.ContentAlertWindow, e.Settings.ContentAlertAfter, e.Settings.ContentAlertCooldown)
+	if err != nil {
+		return err
+	}
+	if n > 0 {
+		e.alerts.Add(float64(n), store.AlertContentChanged)
+	}
+	return nil
 }
 
 func outcomeOf(status string) classify.Outcome {

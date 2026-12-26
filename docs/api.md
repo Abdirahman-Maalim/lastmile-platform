@@ -131,6 +131,15 @@ Each run then shows `receipt_status`, `receipt_at` and `receipt_check`:
 
 `GET /v1/incidents?before=&limit=` lists incidents. An incident opens after 3 failures in a row that are classified `client` on one plan and network, and closes after 2 successes.
 
+`GET /v1/alerts?before=&limit=` lists quality alerts, newest first. They flag problems a delivery rate alone does not show, and are sent by email and webhook like incidents:
+
+| `kind` | When |
+|---|---|
+| `false_delivery` | Your provider's receipt said delivered (`POST /v1/receipts`), but the message never reached our phone. One alert covers the receipts found in one check, per plan and network. |
+| `content_changed` | 3 or more messages within an hour arrived with a changed sender ID or text on one plan and network. A single odd message only shows in the monthly report. After an alert, that plan and network stay quiet for 6 hours. |
+
+Each alert gives `runs` (how many test messages), `sender_changed` and `text_changed` (for `content_changed`), and `first_at` and `last_at`. The webhook body is `{"event": "alert.false_delivery", "alert": {…}}`.
+
 `GET /v1/usage?month=2026-12` shows test runs (and hosted SMS, for testing platforms) per day, with totals.
 
 ## Alerts
@@ -147,7 +156,7 @@ Webhooks are `POST` requests with a JSON body:
               "cause": "3 tests in a row failed on safaricom: …", "started_at": "2026-12-18T10:04:00Z"}}
 ```
 
-Events: `incident.opened`, `incident.closed`, and for testing platforms `sms.received`. Failed deliveries are retried with growing gaps for about 3 hours. Answer with any 2xx status within 10 seconds.
+Events: `incident.opened`, `incident.closed`, `alert.false_delivery`, `alert.content_changed`, and for testing platforms `sms.received`. Failed deliveries are retried with growing gaps for about 3 hours. Answer with any 2xx status within 10 seconds.
 
 Deliveries can arrive out of order (they are sent in parallel and retried independently). Use the times in the body, not arrival order: for example, an `incident.opened` that already has `ended_at` may arrive after its `incident.closed`.
 

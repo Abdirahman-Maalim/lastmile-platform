@@ -69,6 +69,7 @@ func (h *Handler) Routes(mux *http.ServeMux) {
 	mux.Handle("GET /v1/runs", h.auth(h.listRuns))
 	mux.Handle("POST /v1/receipts", h.auth(h.postReceipts))
 	mux.Handle("GET /v1/incidents", h.auth(h.listIncidents))
+	mux.Handle("GET /v1/alerts", h.auth(h.listAlerts))
 	mux.Handle("GET /v1/usage", h.auth(h.usage))
 	mux.Handle("GET /v1/hosting/numbers", h.auth(h.hostedNumbers))
 }
@@ -640,6 +641,22 @@ func (h *Handler) postReceipts(w http.ResponseWriter, r *http.Request, c caller)
 			}
 		}
 		httpx.WriteJSON(w, http.StatusOK, map[string]any{"accepted": accepted, "unknown": unknown})
+		return nil
+	})
+}
+
+func (h *Handler) listAlerts(w http.ResponseWriter, r *http.Request, c caller) {
+	before, limit, err := h.page(r)
+	if err != nil {
+		h.writeInputError(w, r, err)
+		return
+	}
+	h.inClient(w, r, c, func(ctx context.Context, tx *store.ClientTx) error {
+		as, err := tx.ListQualityAlerts(ctx, before, limit)
+		if err != nil {
+			return err
+		}
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{"alerts": orEmpty(as)})
 		return nil
 	})
 }
