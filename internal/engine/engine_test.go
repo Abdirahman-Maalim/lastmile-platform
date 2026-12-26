@@ -476,6 +476,80 @@ func TestReceiptFromAnotherClientIsIgnored(t *testing.T) {
 	}
 }
 
+func (w *world) qualityAlerts() []store.QualityAlert {
+	w.t.Helper()
+	var out []store.QualityAlert
+	w.must(w.db.ForClient(w.ctx, w.client, func(tx *store.ClientTx) error {
+		var err error
+		out, err = tx.ListQualityAlerts(w.ctx, w.clock().Add(time.Hour), 100)
+		return err
+	}))
+	return out
+}
+
+func TestFalseDeliveryReceiptRaisesOneAlert(t *testing.T) {
+	w := newWorld(t)
+	w.setMode("silent")
+	w.cycle(true, "safaricom", "airtel")
+	r := w.clientRuns()[0]
+	if r.Status != store.RunMissing || r.Classification == "" {
+		t.Fatalf("run %s / %q, want missing and classified", r.Status, r.Classification)
+	}
+	// The receipt arrives after the run has been classified.
+	w.forwardReceipt(store.ReceiptInput{RunID: r.ID, Status: store.ReceiptDelivered, At: *r.SentAt})
+	w.must(w.eng.Classify(w.ctx))
+	w.must(w.eng.Classify(w.ctx)) // reported once only
+	as := w.qualityAlerts()
+	if len(as) != 1 || as[0].Kind != store.AlertFalseDelivery || as[0].Runs != 1 || as[0].Network != "safaricom" {
+		t.Fatalf("alerts: %+v", as)
+	}
+}
+
+func TestHonestFailureReceiptRaisesNoAlert(t *testing.T) {
+	w := newWorld(t)
+	w.setMode("silent")
+	w.cycle(true, "safaricom", "airtel")
+	r := w.clientRuns()[0]
+	w.forwardReceipt(store.ReceiptInput{RunID: r.ID, Status: store.ReceiptFailed, At: *r.SentAt})
+	w.must(w.eng.Classify(w.ctx))
+	if as := w.qualityAlerts(); len(as) != 0 {
+		t.Fatalf("alerts: %+v", as)
+	}
+}
+
+func TestRepeatedSenderChangesRaiseOneAlert(t *testing.T) {
+	w := newWorld(t)
+	w.expectText("Your login code is {code}")
+	w.setMode("new_sender")
+	for i := 0; i < 2; i++ {
+		w.cycle(true, "safaricom", "airtel")
+	}
+	if as := w.qualityAlerts(); len(as) != 0 {
+		t.Fatalf("alert after only 2 changed messages: %+v", as)
+	}
+	for i := 0; i < 3; i++ {
+		w.cycle(true, "safaricom", "airtel")
+	}
+	as := w.qualityAlerts()
+	if len(as) != 1 || as[0].Kind != store.AlertContentChanged || as[0].Runs < 3 || as[0].SenderChanged != as[0].Runs || as[0].TextChanged != 0 {
+		t.Fatalf("alerts: %+v", as)
+	}
+}
+
+func TestSingleChangedMessageRaisesNoAlert(t *testing.T) {
+	w := newWorld(t)
+	w.expectText("Your login code is {code}")
+	w.setMode("new_text")
+	w.cycle(true, "safaricom", "airtel")
+	w.setMode("deliver")
+	for i := 0; i < 3; i++ {
+		w.cycle(true, "safaricom", "airtel")
+	}
+	if as := w.qualityAlerts(); len(as) != 0 {
+		t.Fatalf("alerts: %+v", as)
+	}
+}
+
 func TestEndpointErrorIsTheClients(t *testing.T) {
 	w := newWorld(t)
 	w.setMode("error")

@@ -112,8 +112,93 @@ func (n *Notifier) Announce(ctx context.Context) error {
 				return err
 			}
 		}
-		return nil
+		return n.announceAlerts(ctx, tx, now)
 	})
+}
+
+// AlertPayload is the webhook body for quality alert events.
+type AlertPayload struct {
+	Event string    `json:"event"`
+	Alert AlertInfo `json:"alert"`
+}
+
+// AlertInfo describes a quality alert to a client.
+type AlertInfo struct {
+	ID            string    `json:"id"`
+	Kind          string    `json:"kind"`
+	PlanID        string    `json:"plan_id"`
+	PlanName      string    `json:"plan_name"`
+	Network       string    `json:"network"`
+	Runs          int       `json:"runs"`
+	SenderChanged int       `json:"sender_changed,omitempty"`
+	TextChanged   int       `json:"text_changed,omitempty"`
+	FirstAt       time.Time `json:"first_at"`
+	LastAt        time.Time `json:"last_at"`
+}
+
+// announceAlerts queues a webhook and an email for each new quality alert.
+func (n *Notifier) announceAlerts(ctx context.Context, tx *store.SystemTx, now time.Time) error {
+	notices, err := tx.LockAlertNotices(ctx, 100)
+	if err != nil {
+		return err
+	}
+	for _, a := range notices {
+		if err := tx.Savepoint(ctx); err != nil {
+			return err
+		}
+		if err := n.announceAlert(ctx, tx, a, now); err != nil {
+			n.Log.ErrorContext(ctx, "announcing quality alert failed", "alert", a.ID, "err", err)
+			if err := tx.RollbackTo(ctx); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := tx.ReleaseSavepoint(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (n *Notifier) announceAlert(ctx context.Context, tx *store.SystemTx, a store.AlertNotice, now time.Time) error {
+	event := "alert." + a.Kind
+	if a.WebhookURL != "" {
+		info := AlertInfo{ID: a.ID, Kind: a.Kind, PlanID: a.PlanID, PlanName: a.PlanName, Network: a.Network,
+			Runs: a.Runs, SenderChanged: a.SenderChanged, TextChanged: a.TextChanged, FirstAt: a.FirstAt, LastAt: a.LastAt}
+		if err := tx.QueueWebhook(ctx, a.ClientID, "", event, "alert:"+a.ID+":webhook",
+			AlertPayload{Event: event, Alert: info}, now); err != nil {
+			return err
+		}
+	}
+	if a.AlertEmail != "" && n.Mail != nil {
+		subject, body := alertEmail(a)
+		if err := tx.QueueEmail(ctx, a.ClientID, "alert:"+a.ID+":email", a.AlertEmail, subject, body, now); err != nil {
+			return err
+		}
+	}
+	return tx.MarkAlertNotified(ctx, a.ID, now)
+}
+
+func alertEmail(a store.AlertNotice) (string, string) {
+	what := fmt.Sprintf("%s on %s", a.PlanName, a.Network)
+	var b strings.Builder
+	var title string
+	switch a.Kind {
+	case store.AlertFalseDelivery:
+		title = "Delivery receipts that did not match"
+		fmt.Fprintf(&b, "Your SMS provider reported %d test message(s) for %s as delivered, but they never reached our phone.\n\n", a.Runs, what)
+		b.WriteString("A supplier on this route may be sending delivery receipts for messages it did not deliver. Your customers may not be receiving their codes.\n\n")
+	default:
+		title = "Messages arriving changed"
+		fmt.Fprintf(&b, "%d test message(s) for %s arrived changed on the way.\n", a.Runs, what)
+		fmt.Fprintf(&b, "Sender ID changed: %d. Text changed: %d.\n\n", a.SenderChanged, a.TextChanged)
+		b.WriteString("This often means a supplier switched your messages to another route. A changed sender ID can make your messages look like a scam to customers.\n\n")
+	}
+	fmt.Fprintf(&b, "First: %s\n", a.FirstAt.UTC().Format(time.RFC1123))
+	fmt.Fprintf(&b, "Last: %s\n", a.LastAt.UTC().Format(time.RFC1123))
+	fmt.Fprintf(&b, "Alert ID: %s\n", a.ID)
+	b.WriteString("\nThis message was sent automatically by lastmile.\n")
+	return truncateRunes(fmt.Sprintf("[lastmile] %s: %s", title, what), 200), truncateRunes(b.String(), 20000)
 }
 
 func (n *Notifier) announceOne(ctx context.Context, tx *store.SystemTx, in store.IncidentNotice, now time.Time) error {

@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -151,6 +152,39 @@ func TestIncidentAnnouncedBySignedWebhookAndEmail(t *testing.T) {
 	}
 	if n := e.raw.Count(`SELECT count(*) FROM webhook_deliveries WHERE payload IS NOT NULL`); n != 0 {
 		t.Fatalf("%d delivered payloads kept", n)
+	}
+}
+
+func TestQualityAlertAnnouncedOnce(t *testing.T) {
+	e := setup(t)
+	r := newReceiver(t)
+	e.setWebhook(t, r)
+	var planID string
+	e.must(t, e.db.ForClient(e.ctx, e.client, func(tx *store.ClientTx) error {
+		if err := tx.AcceptTerms(e.ctx, "v", "x"); err != nil {
+			return err
+		}
+		p, err := tx.CreatePlan(e.ctx, "v", store.PlanInput{Name: "OTP", TriggerKind: "manual", Networks: []string{"airtel"},
+			IntervalSeconds: 300, LateAfterSeconds: 30, TimeoutSeconds: 300, Enabled: true})
+		planID = p.ID
+		return err
+	}))
+	e.raw.Exec(`INSERT INTO quality_alerts (client_id, plan_id, network, kind, runs, first_at, last_at)
+		VALUES ($1, $2, 'airtel', 'false_delivery', 2, now(), now())`, e.client, planID)
+
+	e.must(t, e.n.Announce(e.ctx))
+	e.must(t, e.n.Announce(e.ctx)) // announcing again queues nothing new
+	e.must(t, e.n.DeliverWebhooks(e.ctx))
+	e.must(t, e.n.DeliverEmails(e.ctx))
+	if len(r.got) != 1 || r.got[0]["event"] != "alert.false_delivery" || r.badSigs != 0 {
+		t.Fatalf("webhooks: %v (bad signatures %d)", r.got, r.badSigs)
+	}
+	alert, _ := r.got[0]["alert"].(map[string]any)
+	if alert["runs"] != float64(2) || alert["plan_name"] != "OTP" || alert["network"] != "airtel" {
+		t.Fatalf("alert payload: %v", alert)
+	}
+	if len(e.mail.sent) != 1 || !strings.Contains(e.mail.sent[0], "Delivery receipts that did not match: OTP on airtel") {
+		t.Fatalf("emails: %v", e.mail.sent)
 	}
 }
 
