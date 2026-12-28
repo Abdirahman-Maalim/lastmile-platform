@@ -1,0 +1,23 @@
+
+html{scroll-behavior:smooth}body{margin:0;background:#070B14}
+[hidden]{display:none!important}
+section[id]{scroll-margin-top:84px}
+:focus-visible{outline:2px solid #5EEAD4;outline-offset:2px}
+a{color:#5EEAD4}a:hover{color:#99F6E4}
+.r{animation:rise linear both;animation-timeline:view();animation-range:entry 5% cover 28%}
+@keyframes rise{from{opacity:0;transform:translateY(32px)}}
+.pulse{animation:pulse 1.8s ease-in-out infinite}
+@keyframes pulse{50%{opacity:.35}}
+.feed{animation:feed 14s linear infinite}
+@keyframes feed{from{transform:translateY(0)}to{transform:translateY(-50%)}}
+.fadein{animation:fadein .5s ease}
+@keyframes fadein{from{opacity:0;transform:translateY(10px)}}
+@media (prefers-reduced-motion: reduce){.r,.pulse,.feed,.fadein{animation:none}}
+@media (max-width:760px){
+nav a:not(.cta){display:none}
+header,section,section>div,footer{padding-left:20px!important;padding-right:20px!important}
+h1{font-size:42px!important}
+h2{font-size:32px!important}
+#trial h2{font-size:36px!important}
+#networks>div{padding:24px!important}
+}

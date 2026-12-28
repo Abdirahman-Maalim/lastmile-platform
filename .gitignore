@@ -19,3 +19,4 @@ probe/termux/config.env
 .DS_Store
 deploy/secrets/
 deploy/backups/
+web/.wrangler/
