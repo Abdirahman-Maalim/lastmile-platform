@@ -60,7 +60,7 @@ func TestClientEmailsExplainThemselves(t *testing.T) {
 			return incident("incident.opened", classify.Inputs{Outcome: classify.TriggerFailed, ProbeHealthy: true, TriggerBadConfig: true}, nil)
 		}, []string{"cannot use the address", "Check the address"}, []string{"Ask your SMS provider"}},
 		{"fixed", func() (string, string) { return incident("incident.closed", missing, nil) },
-			[]string{"fixed, codes are arriving on Airtel again", "Closed: Tuesday 29 December 2026, 10:31 AM Kenya time"}, nil},
+			[]string{"fixed, codes are arriving on Airtel again", "Closed: Tuesday 29 December 2026, 07:31 UTC"}, nil},
 		{"testing stopped", func() (string, string) {
 			return incident("incident.closed", missing, map[string]any{"closed_because": store.ClosedTestsStopped})
 		}, []string{"no longer testing", "does not mean the problem is fixed"}, []string{"arriving on Airtel again"}},
@@ -79,12 +79,12 @@ func TestClientEmailsExplainThemselves(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			subject, body := c.make()
 			all := subject + "\n\n" + body
-			for _, w := range append(c.want, happened, todo, "WHEN", "WHY YOU ARE GETTING THIS", "Kenya time", "Reference: ref-") {
+			for _, w := range append(c.want, happened, todo, "WHEN", "WHY YOU ARE GETTING THIS", " UTC", "Reference: ref-") {
 				if !strings.Contains(all, w) {
 					t.Errorf("missing %q", w)
 				}
 			}
-			for _, w := range append(c.not, "UTC", "self-test", "%!") {
+			for _, w := range append(c.not, "Kenya", "self-test", "%!") {
 				if strings.Contains(all, w) {
 					t.Errorf("should not say %q", w)
 				}
