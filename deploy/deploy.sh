@@ -22,6 +22,8 @@ cd "$(dirname "$0")"
 DEPLOY_LOG="${DEPLOY_LOG:-$HOME/lastmile-deploy.log}"
 WAIT_SECONDS="${WAIT_SECONDS:-120}"
 compose() { docker compose -f compose.yaml "$@"; }
+# The monitoring stack shares this project name; it is not an orphan.
+export COMPOSE_IGNORE_ORPHANS=1
 say() { echo "$(date -u +%FT%TZ) $*"; }
 die() { echo "deploy FAILED: $*" >&2; exit 1; }
 
@@ -48,6 +50,7 @@ esac
 [ -f .env ] || die "deploy/.env is missing (copy .env.example and fill it in)"
 [ -d secrets ] || die "deploy/secrets is missing (run ./gen-secrets.sh first)"
 command -v docker >/dev/null || die "docker is not installed"
+docker info >/dev/null 2>&1 || die "cannot reach Docker. Try: sudo systemctl start docker"
 if ! git diff --quiet || ! git diff --cached --quiet; then
   git status --short
   die "the checkout has local changes to tracked files: commit, stash or discard them first"
@@ -82,11 +85,15 @@ fi
 # ---- 2. Back up first -------------------------------------------------------
 if [ "${SKIP_BACKUP:-}" = 1 ]; then
   say "skipping backup (SKIP_BACKUP=1)"
-elif [ -n "$(compose ps -q --status running postgres 2>/dev/null)" ]; then
+elif docker volume inspect lastmile_pgdata >/dev/null 2>&1; then
+  if [ -z "$(compose ps -q --status running postgres)" ]; then
+    say "the database is stopped, starting it"
+    compose up -d --wait postgres || die "the database did not start, nothing was changed"
+  fi
   say "backing up the database"
   ./backup.sh || die "backup failed, nothing was changed"
 else
-  die "the database is not running, so it can't be backed up. For the very first deploy run: SKIP_BACKUP=1 ./deploy.sh"
+  die "this server has no lastmile database yet. If it is a new server run: SKIP_BACKUP=1 ./deploy.sh"
 fi
 
 # ---- 3. Check out and build -------------------------------------------------
