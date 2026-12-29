@@ -8,6 +8,8 @@ Plain HTML, CSS and JavaScript: no build step. Hosted on Cloudflare Pages.
 | `public/index.html` | The page |
 | `public/site.css`, `public/app.js` | Styles and the interactive parts (login story, network picker, sign-up forms) |
 | `functions/api/signup.js` | `POST /api/signup`: saves free-week requests (email, company, time, country) in Cloudflare KV |
+| `public/privacy.html` | Privacy page. Keep it in step with what the app and the sign-up form really store |
+| `public/404.html` | Shown for unknown addresses |
 | `public/thanks.html` | Shown after signing up when JavaScript is off |
 | `public/_headers` | Security headers (CSP, HSTS, nosniff) |
 
@@ -25,7 +27,7 @@ Until step 4 is done, the form answers "Sign-up is not open yet".
 
 ## Reading sign-ups
 
-Dashboard: KV → `lastmile-signups` → each key is `signup:<email>`.
+Dashboard: KV → `lastmile-signups` → each key is `signup:<email>`. Entries delete themselves after a year; delete one by hand if the person asks.
 Command line: `npx wrangler kv key list --namespace-id <id>`.
 
 ## Run it locally

@@ -22,7 +22,7 @@
       dot.style.background = done ? '#5EEAD4' : '#24324A';
       dot.style.color = done ? '#04201C' : '#C9D3E3';
     });
-    $('#clock').textContent = step >= 2 ? '09:16' : '09:14';
+    $('#clock').textContent = step >= 3 ? '09:41' : step >= 2 ? '09:16' : '09:14';
     $('#aTime').textContent = step === 1 ? '0:06' : '0:02';
     show('sWait', step === 0);
     show('sGot', step >= 1);

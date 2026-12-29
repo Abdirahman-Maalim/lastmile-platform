@@ -4,6 +4,9 @@
 
 const EMAIL = /^[^\s@<>"]{1,64}@[^\s@<>"]{1,190}\.[A-Za-z]{2,24}$/;
 
+// Cloudflare deletes each entry by itself after a year, as the privacy page says.
+const KEEP_SECONDS = 365 * 24 * 60 * 60;
+
 function reply(request, status, body) {
   const wantsJSON = (request.headers.get('Accept') || '').includes('application/json');
   if (wantsJSON) {
@@ -59,7 +62,7 @@ export async function onRequestPost({ request, env }) {
     country: request.cf && request.cf.country ? String(request.cf.country) : '',
   };
   try {
-    await env.SIGNUPS.put(key, JSON.stringify(record), { metadata: { at: record.at, company } });
+    await env.SIGNUPS.put(key, JSON.stringify(record), { expirationTtl: KEEP_SECONDS, metadata: { at: record.at, company } });
   } catch (err) {
     console.error('saving a sign-up failed', err); // for example, the daily write limit
     return reply(request, 503, { error: 'We could not save that just now. Please try again later.' });
