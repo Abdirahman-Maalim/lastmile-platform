@@ -13,7 +13,7 @@ import (
 // Every email answers the same questions, in this order: what happened, what
 // it likely means, what to do, when, and why the reader is getting it. They
 // are written for someone who has never seen our terms: no "runs",
-// "self-tests" or UTC times.
+// "self-tests".
 
 type section struct{ title, text string }
 
@@ -41,9 +41,9 @@ const (
 	whyOwner  = "This address is set as the owner of this lastmile server. Clients do not get this email."
 )
 
-// kenyaTime writes a time the way a reader in Kenya expects it.
-func kenyaTime(t time.Time) string {
-	return t.In(store.Nairobi).Format("Monday 2 January 2006, 3:04 PM") + " Kenya time"
+// utcTime writes a time in UTC: clients can be in any country.
+func utcTime(t time.Time) string {
+	return t.UTC().Format("Monday 2 January 2006, 15:04 UTC")
 }
 
 func networkName(n string) string {
@@ -64,10 +64,10 @@ type evidence struct {
 }
 
 func incidentEmail(in store.IncidentNotice, info IncidentInfo) (string, string) {
-	times := []string{"Detected: " + kenyaTime(info.StartedAt)}
+	times := []string{"Detected: " + utcTime(info.StartedAt)}
 	closed := in.Event == "incident.closed"
 	if closed && info.EndedAt != nil {
-		times = append(times, "Closed: "+kenyaTime(*info.EndedAt))
+		times = append(times, "Closed: "+utcTime(*info.EndedAt))
 	}
 	switch in.Scope {
 	case "client":
@@ -177,9 +177,9 @@ func messages(n int) string {
 
 func alertEmail(a store.AlertNotice) (string, string) {
 	net := networkName(a.Network)
-	times := []string{"First: " + kenyaTime(a.FirstAt), "Latest: " + kenyaTime(a.LastAt)}
+	times := []string{"First: " + utcTime(a.FirstAt), "Latest: " + utcTime(a.LastAt)}
 	if a.Runs == 1 {
-		times = []string{kenyaTime(a.LastAt)}
+		times = []string{utcTime(a.LastAt)}
 	}
 	it, was := "them", "were"
 	if a.Runs == 1 {

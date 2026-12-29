@@ -769,7 +769,7 @@ func (e *Engine) ProbeHealth(ctx context.Context) error {
 				continue
 			}
 			opened, err := tx.OpenProbeIncident(ctx, p.ProbeID,
-				fmt.Sprintf("probe %s has not sent a heartbeat since %s", p.Name, p.LastSeenAt.In(store.Nairobi).Format("Monday 2 January 2006, 3:04 PM")+" Kenya time"), now)
+				fmt.Sprintf("probe %s has not sent a heartbeat since %s", p.Name, p.LastSeenAt.UTC().Format("Monday 2 January 2006, 15:04 UTC")), now)
 			if err != nil {
 				return err
 			}
