@@ -58,7 +58,12 @@ export async function onRequestPost({ request, env }) {
     at: new Date().toISOString(),
     country: request.cf && request.cf.country ? String(request.cf.country) : '',
   };
-  await env.SIGNUPS.put(key, JSON.stringify(record), { metadata: { at: record.at, company } });
+  try {
+    await env.SIGNUPS.put(key, JSON.stringify(record), { metadata: { at: record.at, company } });
+  } catch (err) {
+    console.error('saving a sign-up failed', err); // for example, the daily write limit
+    return reply(request, 503, { error: 'We could not save that just now. Please try again later.' });
+  }
   return reply(request, 200, { ok: true });
 }
 

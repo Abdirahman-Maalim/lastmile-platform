@@ -113,6 +113,12 @@ func (s *SystemTx) ClaimDuePlans(ctx context.Context, now time.Time, currentTerm
 	return out, rows.Err()
 }
 
+// SetNextRun moves a plan's next run time.
+func (s *SystemTx) SetNextRun(ctx context.Context, planID string, at time.Time) error {
+	res, err := s.q.ExecContext(ctx, `UPDATE test_plans SET next_run_at = $2 WHERE id = $1`, planID, at)
+	return mustAffect(res, err)
+}
+
 // SIMPick says what kind of SIM to choose.
 type SIMPick struct {
 	Network      string

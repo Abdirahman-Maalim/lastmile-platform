@@ -160,9 +160,11 @@ func (h *Handler) heartbeat(w http.ResponseWriter, r *http.Request, probeID stri
 	case req.BatteryPct != nil && (*req.BatteryPct < 0 || *req.BatteryPct > 100):
 		httpx.WriteError(w, http.StatusBadRequest, "battery_pct must be 0 to 100")
 		return
-	case req.SignalDBM != nil && (*req.SignalDBM < -200 || *req.SignalDBM > 0):
-		httpx.WriteError(w, http.StatusBadRequest, "signal_dbm must be between -200 and 0")
-		return
+	}
+	// Android gives 2147483647 when it does not know the signal. Drop such a
+	// reading, not the heartbeat: without one the phone counts as dead.
+	if req.SignalDBM != nil && (*req.SignalDBM < -200 || *req.SignalDBM > 0) {
+		req.SignalDBM = nil
 	}
 	var offset int64
 	err := h.DB.System(r.Context(), func(tx *store.SystemTx) error {

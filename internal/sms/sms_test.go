@@ -1,6 +1,10 @@
 package sms
 
-import "testing"
+import (
+	"strings"
+	"testing"
+	"unicode/utf8"
+)
 
 func TestNormalizeKenyanMSISDN(t *testing.T) {
 	good := map[string]string{
@@ -99,5 +103,11 @@ func TestExpectedText(t *testing.T) {
 	re = CompileExpectedText("Code (KE): {code} [valid 5 min] *")
 	if !TextMatches(re, "Code (KE): 1234 [valid 5 min] *") || TextMatches(re, "Code KE: 1234 valid 5 min ") {
 		t.Error("special characters must match literally")
+	}
+}
+
+func TestLongSenderIsCutOnACharacter(t *testing.T) {
+	if s := NormalizeSender(strings.Repeat("A", 63) + "é"); !utf8.ValidString(s) || s != strings.Repeat("A", 63) {
+		t.Fatalf("got %q", s)
 	}
 }

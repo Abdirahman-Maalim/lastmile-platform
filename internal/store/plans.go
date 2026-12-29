@@ -28,6 +28,9 @@ type Plan struct {
 	Enabled          bool            `json:"enabled"`
 	NextRunAt        time.Time       `json:"next_run_at"`
 	CreatedAt        time.Time       `json:"created_at"`
+	// Warnings are notes about settings that won't behave as a client may
+	// expect. Filled in by the API; never stored.
+	Warnings []string `json:"warnings,omitempty"`
 
 	triggerSecretEnc []byte
 }

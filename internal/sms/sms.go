@@ -72,7 +72,7 @@ func NormalizeSender(raw string) string {
 		return unicode.ToUpper(r)
 	}, s)
 	if len(s) > 64 {
-		s = s[:64]
+		s = strings.ToValidUTF8(s[:64], "") // never half a character
 	}
 	return s
 }

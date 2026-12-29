@@ -318,3 +318,13 @@ func TestEventBudget(t *testing.T) {
 		t.Fatalf("over-budget batch got %d", rec.Code)
 	}
 }
+
+// Android reports 2147483647 when a phone does not know its signal. That
+// must not cost the heartbeat: without one the phone counts as dead.
+func TestHeartbeatWithUnknownSignalIsAccepted(t *testing.T) {
+	f := setup(t, 0)
+	rec, _ := f.post(t, "/v1/probe/heartbeat", f.token, map[string]any{"phone_time": f.now, "signal_dbm": 2147483647, "battery_pct": 80})
+	if rec.Code != 200 {
+		t.Fatalf("got %d", rec.Code)
+	}
+}

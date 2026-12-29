@@ -53,8 +53,11 @@ func (s *SystemTx) RaiseFalseDeliveryAlerts(ctx context.Context, now time.Time) 
 
 // RaiseContentAlerts opens an alert for a plan and network when at least
 // threshold messages in the last window arrived with a changed sender ID
-// or text. A single odd message is left to the monthly report; once alerted,
-// a plan and network stay quiet for cooldown.
+// or text. Plans tested too rarely to reach the threshold within window get
+// a longer one: the time threshold+1 of their tests take. A single odd
+// message is left to the monthly report; once alerted, a plan and network
+// stay quiet for cooldown, and messages already reported are not counted
+// again.
 func (s *SystemTx) RaiseContentAlerts(ctx context.Context, now time.Time, window time.Duration, threshold int, cooldown time.Duration) (int, error) {
 	res, err := s.q.ExecContext(ctx, `
 		INSERT INTO quality_alerts (client_id, plan_id, network, kind, runs, sender_changed, text_changed,
@@ -63,14 +66,15 @@ func (s *SystemTx) RaiseContentAlerts(ctx context.Context, now time.Time, window
 		       count(*) FILTER (WHERE r.sender_changed), count(*) FILTER (WHERE r.text_changed),
 		       min(r.delivered_at), max(r.delivered_at), $1
 		FROM test_runs r JOIN test_plans p ON p.id = r.plan_id
-		WHERE p.kind = 'client' AND r.created_at >= $1::timestamptz - make_interval(secs => $2)
+		WHERE p.kind = 'client' AND r.created_at >= $1::timestamptz
+		    - make_interval(secs => greatest($2, ($3::int + 1) * greatest(p.interval_seconds, p.timeout_seconds + 120)))
 		  AND r.status IN ('delivered', 'late') AND (r.sender_changed OR r.text_changed)
 		  AND NOT EXISTS (
 		    SELECT 1 FROM quality_alerts q
 		    WHERE q.plan_id = r.plan_id AND q.network = r.network AND q.kind = 'content_changed'
-		      AND q.created_at > $1::timestamptz - make_interval(secs => $4))
+		      AND (q.created_at > $1::timestamptz - make_interval(secs => $4) OR q.last_at >= r.delivered_at))
 		GROUP BY r.client_id, r.plan_id, r.network
-		HAVING count(*) >= $3`, now, window.Seconds(), threshold, cooldown.Seconds())
+		HAVING count(*) >= $3::int`, now, window.Seconds(), threshold, cooldown.Seconds())
 	if err != nil {
 		return 0, err
 	}

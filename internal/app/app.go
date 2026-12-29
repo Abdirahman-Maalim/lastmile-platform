@@ -5,8 +5,10 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -191,7 +193,7 @@ func (a *App) loop(ctx context.Context, w Worker) {
 func safeRun(ctx context.Context, fn func(context.Context) error) (err error) {
 	defer func() {
 		if p := recover(); p != nil {
-			err = errors.New("worker panicked")
+			err = fmt.Errorf("worker panicked: %v\n%s", p, debug.Stack())
 		}
 	}()
 	return fn(ctx)

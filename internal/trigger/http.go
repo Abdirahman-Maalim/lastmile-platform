@@ -15,6 +15,7 @@ import (
 	"net/textproto"
 	"net/url"
 	"strings"
+	"unicode"
 
 	"github.com/Abdirahman-Maalim/lastmile-platform/internal/netguard"
 )
@@ -165,18 +166,26 @@ func HTTP(ctx context.Context, client *http.Client, opts netguard.Options, cfg H
 		if dec.Decode(&m) == nil {
 			switch v := m[cfg.MessageIDField].(type) {
 			case string:
-				res.GatewayMessageID = truncate(v, 200)
+				res.GatewayMessageID = cleanID(v)
 			case json.Number:
-				res.GatewayMessageID = truncate(v.String(), 200)
+				res.GatewayMessageID = cleanID(v.String())
 			}
 		}
 	}
 	return res, nil
 }
 
-func truncate(s string, n int) string {
-	if len(s) > n {
-		return s[:n]
+// cleanID makes a client's message ID safe to store: at most 200 bytes, cut
+// between characters, without control characters or broken text (which
+// Postgres refuses).
+func cleanID(s string) string {
+	if len(s) > 200 {
+		s = s[:200]
 	}
-	return s
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, strings.ToValidUTF8(s, ""))
 }

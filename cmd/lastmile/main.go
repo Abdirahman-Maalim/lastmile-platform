@@ -4,6 +4,7 @@
 //	lastmile migrate   apply database migrations and exit
 //	lastmile admin     operator commands (clients, keys, probes, SIMs)
 //	lastmile report    a client's monthly delivery report
+//	lastmile healthcheck  exit 0 if the running server is ready (for Docker)
 //	lastmile version   print the version
 package main
 
@@ -50,6 +51,7 @@ commands:
   migrate    apply database migrations and exit
   admin      operator commands (run "lastmile admin" to list them)
   report     a client's monthly report: report --client ID [--month 2026-12] [--format text|html]
+  healthcheck  exit 0 if the server on this machine is ready (used by Docker)
   version    print the version
 `)
 	return fmt.Errorf("no command given")
@@ -62,6 +64,9 @@ func run(args []string) error {
 	if args[0] == "version" {
 		fmt.Println(app.Version)
 		return nil
+	}
+	if args[0] == "healthcheck" {
+		return healthcheck(args[1:])
 	}
 
 	cfg, err := config.Load()
@@ -111,6 +116,9 @@ func run(args []string) error {
 		if err != nil {
 			return err
 		}
+		if len(cfg.TrustedProxies) == 0 && !cfg.Development() {
+			log.Warn("LASTMILE_TRUSTED_PROXIES is not set: behind a proxy or tunnel every caller shares one address, so one caller's failed logins would lock out all of them")
+		}
 		guard := netguard.Options{AllowPrivate: cfg.Development()}
 		var mailer notify.Mailer
 		if cfg.SMTP.Host != "" {
@@ -123,7 +131,7 @@ func run(args []string) error {
 		probes := ingest.New(db, a.Keys, log, a.Metrics, a.IPs, cfg.ProbeRatePerMinute, cfg.ProbeEventsPerMin)
 		probes.OnSMS = append(probes.OnSMS, notifier.ForwardHosted)
 		clients := api.New(db, a.Keys, log, a.Metrics, a.IPs, guard, terms.Version, cfg.APIRatePerMinute)
-		eng := engine.New(db, a.Keys, log, a.Metrics, guard, terms.Version, engine.Settings{})
+		eng := engine.New(db, a.Keys, log, a.Metrics, guard, terms.Version, engine.Settings{StartupGrace: 2 * time.Minute})
 		a.AddWorker(app.Worker{Name: "schedule", Every: cfg.SchedulerEvery, Run: eng.Schedule})
 		a.AddWorker(app.Worker{Name: "trigger", Every: cfg.SchedulerEvery, Run: eng.Trigger})
 		a.AddWorker(app.Worker{Name: "match", Every: cfg.MatcherEvery, Run: eng.Match})
@@ -176,4 +184,26 @@ func run(args []string) error {
 	default:
 		return usage()
 	}
+}
+
+// healthcheck asks the running server's internal port whether it is ready
+// (database reachable). It needs no configuration, so the distroless image
+// can use it as its Docker health check.
+func healthcheck(args []string) error {
+	fs := flag.NewFlagSet("healthcheck", flag.ContinueOnError)
+	url := fs.String("url", "http://127.0.0.1:9090/readyz", "readiness URL")
+	timeout := fs.Duration("timeout", 3*time.Second, "how long to wait")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	c := &http.Client{Timeout: *timeout}
+	resp, err := c.Get(*url)
+	if err != nil {
+		return fmt.Errorf("not ready: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("not ready: %s", resp.Status)
+	}
+	return nil
 }
