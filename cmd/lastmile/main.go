@@ -196,8 +196,13 @@ func healthcheck(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	c := &http.Client{Timeout: *timeout}
-	resp, err := c.Get(*url)
+	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, *url, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("not ready: %w", err)
 	}
