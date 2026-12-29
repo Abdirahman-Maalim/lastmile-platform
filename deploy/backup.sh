@@ -23,7 +23,16 @@ ping() {
   [ -n "${BACKUP_PING_URL:-}" ] || return 0
   curl -fsS -m 10 --retry 3 "${BACKUP_PING_URL}$1" -o /dev/null || true
 }
-trap 'echo "backup FAILED"; ping /fail' ERR
+# On EXIT, not ERR: an ERR trap is skipped when the failure happens inside a
+# function such as compose(), and the failure would pass unnoticed.
+finish() {
+  local rc=$?
+  [ "$rc" -eq 0 ] && return
+  rm -f "${tmp:-}"
+  echo "$(date -u +%FT%TZ) backup FAILED (exit $rc)" >&2
+  ping /fail
+}
+trap finish EXIT
 
 umask 077
 mkdir -p "$BACKUP_DIR"
