@@ -1,5 +1,7 @@
 # lastmile-platform
 
+[![CI](https://github.com/Abdirahman-Maalim/lastmile-platform/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Abdirahman-Maalim/lastmile-platform/actions/workflows/ci.yml?query=branch%3Amain)
+
 Independent monitoring of how customers actually experience digital services, starting with SMS, OTP and USSD delivery from real phones on Kenyan mobile networks.
 
 Real Android phones ("probes") with SIMs on Safaricom, Airtel and Telkom receive test messages. The backend triggers tests, matches each message to its test, works out whether a failure is the client's, the network's or our own phone's, and alerts clients. It also lends numbers to SMS testing platforms and forwards what arrives.
