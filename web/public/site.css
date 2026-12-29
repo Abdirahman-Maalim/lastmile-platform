@@ -21,3 +21,8 @@ h2{font-size:32px!important}
 #trial h2{font-size:36px!important}
 #networks>div{padding:24px!important}
 }
+.doc{max-width:720px;margin:0 auto;padding:48px 24px 96px;color:#C9D3E3;font-family:Inter,system-ui,sans-serif;font-size:17px;line-height:1.65}
+.doc h1,.doc h2{color:#E6EDF7;font-family:'Space Grotesk',Inter,sans-serif;letter-spacing:-0.02em;line-height:1.15}
+.doc h1{font-size:42px;margin:24px 0 8px}
+.doc h2{font-size:24px!important;margin:40px 0 8px}
+.doc li{margin:8px 0}
