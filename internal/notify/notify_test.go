@@ -183,7 +183,7 @@ func TestQualityAlertAnnouncedOnce(t *testing.T) {
 	if alert["runs"] != float64(2) || alert["plan_name"] != "OTP" || alert["network"] != "airtel" {
 		t.Fatalf("alert payload: %v", alert)
 	}
-	if len(e.mail.sent) != 1 || !strings.Contains(e.mail.sent[0], "Delivery receipts that did not match: OTP on airtel") {
+	if len(e.mail.sent) != 1 || !strings.Contains(e.mail.sent[0], "OTP: reported as delivered on Airtel, but never arrived") {
 		t.Fatalf("emails: %v", e.mail.sent)
 	}
 }

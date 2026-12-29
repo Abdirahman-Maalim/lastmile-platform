@@ -100,6 +100,10 @@ func (s *SystemTx) CloseProbeIncident(ctx context.Context, probeID string, now t
 	return affected(res, err)
 }
 
+// ClosedTestsStopped is stored in an incident's evidence, as closed_because,
+// when it was closed because testing stopped, not because tests passed.
+const ClosedTestsStopped = "tests_stopped"
+
 // CloseStaleIncidents closes incidents whose subject went away: the plan
 // was disabled or no longer tests that network, nothing has been tested on
 // it for six intervals (at least an hour), or the probe was revoked. It
@@ -107,7 +111,10 @@ func (s *SystemTx) CloseProbeIncident(ctx context.Context, probeID string, now t
 func (s *SystemTx) CloseStaleIncidents(ctx context.Context, now time.Time) (int, error) {
 	var total int64
 	for _, q := range []string{`
-		UPDATE incidents i SET ended_at = $1
+		UPDATE incidents i SET ended_at = $1,
+		  -- so nobody is told that a problem is fixed when we only lost sight of it
+		  classifier_inputs = CASE WHEN jsonb_typeof(i.classifier_inputs) = 'object' THEN i.classifier_inputs ELSE '{}'::jsonb END
+		    || jsonb_build_object('closed_because', '` + ClosedTestsStopped + `')
 		FROM test_plans p
 		WHERE i.scope = 'client' AND i.ended_at IS NULL AND p.id = i.plan_id
 		  AND (NOT p.enabled OR NOT (i.network = ANY (p.networks)) OR NOT EXISTS (

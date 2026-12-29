@@ -852,4 +852,10 @@ func TestIncidentClosesWhenPlanIsDisabled(t *testing.T) {
 			t.Fatal("incident stayed open after its plan was disabled")
 		}
 	}
+	// It closed because we stopped looking, which must not read as "fixed",
+	// and the evidence for opening it is still there.
+	if n := w.raw.Count(`SELECT count(*) FROM incidents WHERE scope = 'client'
+		AND classifier_inputs->>'closed_because' = $1 AND classifier_inputs->'inputs'->>'outcome' = 'missing'`, store.ClosedTestsStopped); n != 1 {
+		t.Fatal("the reason for closing was not recorded")
+	}
 }

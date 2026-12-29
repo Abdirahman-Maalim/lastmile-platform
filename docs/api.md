@@ -129,7 +129,7 @@ Each run then shows `receipt_status`, `receipt_at` and `receipt_check`:
 
 `receipt_check` is left out while a test is still running, and for tests our own phone spoiled. The monthly report counts each kind per plan and network.
 
-`GET /v1/incidents?before=&limit=` lists incidents. An incident opens after 3 failures in a row that are classified `client` on one plan and network, and closes after 2 successes.
+`GET /v1/incidents?before=&limit=` lists incidents. An incident opens after 3 failures in a row that are classified `client` on one plan and network, and closes after 2 successes. It also closes when testing stops (the plan is paused, or the network is removed); its `evidence` then has `"closed_because": "tests_stopped"`, which does not mean the problem is fixed.
 
 `GET /v1/alerts?before=&limit=` lists quality alerts, newest first. They flag problems a delivery rate alone does not show, and are sent by email and webhook like incidents:
 
