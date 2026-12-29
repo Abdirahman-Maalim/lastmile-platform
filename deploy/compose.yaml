@@ -91,6 +91,12 @@ services:
       - db
       - edge
       - metrics
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/lastmile", "healthcheck"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
     depends_on:
       migrate:
         condition: service_completed_successfully

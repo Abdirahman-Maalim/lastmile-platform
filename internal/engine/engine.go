@@ -54,6 +54,10 @@ type Settings struct {
 	// Extra time after a window closes before a run counts as missing, for
 	// phones that received the SMS in time but upload it a little later.
 	ExpiryGrace time.Duration
+	// After the server starts, wait this long before calling any run
+	// missing: phones may still hold messages they received while it was
+	// down. Zero (the default) turns the wait off.
+	StartupGrace time.Duration
 	// Client endpoints called at once.
 	TriggerConcurrency int
 	// Window before a run in which self-tests count as evidence.
@@ -81,7 +85,7 @@ func (s *Settings) defaults() {
 	set(&s.TriggerClaim, time.Minute)
 	set(&s.ProbePickup, 2*time.Minute)
 	set(&s.MatchSkew, 5*time.Second)
-	set(&s.ExpiryGrace, 2*time.Minute)
+	set(&s.ExpiryGrace, DefaultExpiryGrace)
 	if s.TriggerConcurrency <= 0 {
 		s.TriggerConcurrency = 8
 	}
@@ -116,6 +120,9 @@ type Engine struct {
 	Terms    string
 	Settings Settings
 	Now      func() time.Time
+
+	startMu   sync.Mutex
+	startedAt time.Time
 
 	runs      *metrics.Counter
 	noSIM     *metrics.Counter
@@ -172,6 +179,9 @@ func jitter(max time.Duration) time.Duration {
 
 // Step 1: schedule -----------------------------------------------------------
 
+// noSIMRetry is roughly how soon a plan that found no free SIM tries again.
+const noSIMRetry = 30 * time.Second
+
 // Schedule queues runs for every due plan.
 func (e *Engine) Schedule(ctx context.Context) error {
 	now := e.Now()
@@ -184,7 +194,7 @@ func (e *Engine) Schedule(ctx context.Context) error {
 		for _, p := range plans {
 			// Spread runs over the first quarter of the interval (at most 30s).
 			spread := min(time.Duration(p.IntervalSeconds)*time.Second/4, 30*time.Second)
-			queued := 0
+			queued, skipped := 0, 0
 			for _, network := range p.Networks {
 				// Client tests get a SIM to themselves; self-tests can share,
 				// as they are matched on our own sender and a unique token.
@@ -194,6 +204,7 @@ func (e *Engine) Schedule(ctx context.Context) error {
 					return err
 				}
 				if target == "" {
+					skipped++
 					e.noSIM.Inc(network)
 					continue
 				}
@@ -206,6 +217,7 @@ func (e *Engine) Schedule(ctx context.Context) error {
 						return err
 					}
 					if from == "" {
+						skipped++
 						e.noSIM.Inc(network)
 						continue
 					}
@@ -215,6 +227,20 @@ func (e *Engine) Schedule(ctx context.Context) error {
 					return err
 				}
 				queued++
+			}
+			// A plan that found its SIM busy must not wait a whole interval and
+			// then meet the same rival at the same moment again, for ever.
+			// With nothing queued it tries again shortly; with some networks
+			// queued, its next round moves by a random amount instead, so
+			// those networks are not tested too often.
+			switch {
+			case skipped > 0 && queued == 0:
+				err = tx.SetNextRun(ctx, p.ID, now.Add(noSIMRetry+jitter(noSIMRetry)))
+			case skipped > 0:
+				err = tx.SetNextRun(ctx, p.ID, p.NextRunAt.Add(jitter(2*noSIMRetry)))
+			}
+			if err != nil {
+				return err
 			}
 			if queued > 0 && !p.Internal {
 				if err := tx.AddUsage(ctx, p.ClientID, now, "test_runs", queued); err != nil {
@@ -359,9 +385,23 @@ func (e *Engine) Match(ctx context.Context) error {
 				return err
 			}
 		}
+		if e.startingUp(now) {
+			return nil
+		}
 		_, err = tx.ExpireRuns(ctx, now, e.Settings.ExpiryGrace)
 		return err
 	})
+}
+
+// startingUp reports whether the server started less than StartupGrace ago,
+// counted from the first Match.
+func (e *Engine) startingUp(now time.Time) bool {
+	e.startMu.Lock()
+	defer e.startMu.Unlock()
+	if e.startedAt.IsZero() {
+		e.startedAt = now
+	}
+	return now.Sub(e.startedAt) < e.Settings.StartupGrace
 }
 
 func (e *Engine) matchOne(ctx context.Context, tx *store.SystemTx, w store.WaitingRun, fleet map[string]bool) error {
@@ -376,7 +416,10 @@ func (e *Engine) matchOne(ctx context.Context, tx *store.SystemTx, w store.Waiti
 		// Our own self-test: from our sending SIM, carrying the run's token.
 		raw, err := e.Keys.Decrypt(w.FromMSISDNEnc, store.PurposeMSISDN)
 		if err != nil {
-			return fmt.Errorf("decrypt sending SIM: %w", err)
+			// Only this run is affected: returning an error would undo and
+			// stop the matching of every other run too.
+			e.Log.ErrorContext(ctx, "cannot decrypt the sending SIM's number", "run", w.RunID)
+			return nil
 		}
 		sender := sms.NormalizeSender(string(raw))
 		token := SelfTestToken(w.RunID)
@@ -558,6 +601,7 @@ func (e *Engine) classifyOne(ctx context.Context, tx *store.SystemTx, r store.Fi
 		ProbeHealthy:       healthy,
 		TriggerStatus:      r.TriggerStatus,
 		TriggerUnreachable: r.TriggerErrorKind == store.TriggerErrTransport,
+		TriggerBadConfig:   r.TriggerErrorKind == store.TriggerErrConfig,
 	}
 	if !in.SelfTest && in.Outcome != classify.Delivered && in.Outcome != classify.TriggerFailed {
 		total, failed, err := tx.SelfTestStats(ctx, r.Network, start.Add(-e.Settings.EvidenceWindow), windowEnd)
@@ -594,6 +638,11 @@ func allEqual(xs []string, v string, n int) bool {
 	}
 	return true
 }
+
+// DefaultExpiryGrace is how long after its timeout a run waits for a late
+// upload from the phone before it is closed. A SIM runs one client test at
+// a time, so a plan cannot test more often than timeout plus this grace.
+const DefaultExpiryGrace = 2 * time.Minute
 
 // updateClientIncident opens an incident after OpenAfter client failures in
 // a row on a plan and network, and closes it after CloseAfter successes.

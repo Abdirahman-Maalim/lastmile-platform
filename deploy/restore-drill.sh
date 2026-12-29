@@ -29,7 +29,12 @@ if [ -f "$dump.sha256" ]; then
   echo "checksum ok"
 fi
 
+# Decrypted phone numbers pass through this folder: only we may read it, and
+# it always goes at the end.
+umask 077
+work="$(mktemp -d)"
 cleanup() {
+  rm -rf "$work"
   if [ "${KEEP:-0}" != 1 ]; then
     psql_c -d postgres -c "DROP DATABASE IF EXISTS $DRILL WITH (FORCE)" >/dev/null || true
   fi
@@ -62,14 +67,13 @@ done
 # The real test: can the app read the restored data with our data key?
 url="$(sed "s#/lastmile?#/$DRILL?#" secrets/database_url)"
 if compose run --rm --no-deps -T -e LASTMILE_DATABASE_URL_FILE= -e LASTMILE_DATABASE_URL="$url" \
-     lastmile admin sim list > /tmp/lastmile-drill-sims.json 2>/tmp/lastmile-drill.err; then
-  n="$(grep -c '"number"' /tmp/lastmile-drill-sims.json || true)"
+     lastmile admin sim list > "$work/sims.json" 2>"$work/err"; then
+  n="$(grep -c '"number"' "$work/sims.json" || true)"
   echo "app read the restored copy: $n SIM number(s) decrypted with the data key"
 else
   echo "app could not read the restored copy:" >&2
-  cat /tmp/lastmile-drill.err >&2
+  cat "$work/err" >&2
   exit 1
 fi
-rm -f /tmp/lastmile-drill-sims.json /tmp/lastmile-drill.err
 
 echo "restore drill passed in $(( $(date +%s) - start ))s"

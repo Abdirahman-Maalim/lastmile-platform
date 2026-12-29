@@ -54,7 +54,7 @@ const batchSize = 5000
 
 // Run summarises results and removes expired data.
 //
-// Summaries: the last six days are re-summarised on every run, plus any
+// Summaries: the last summaryDays days are re-summarised on every run, plus any
 // older days missed while the job was not running (tracked in the
 // database), so every day is summarised while all its raw rows exist.
 //
@@ -136,8 +136,9 @@ func minTime(a, b time.Time) time.Time {
 	return a
 }
 
-// summaryDays is how many recent days are re-summarised on every run.
-const summaryDays = 6
+// summaryDays is how many recent days are re-summarised on every run. It
+// covers the 30 days within which a client may still forward a receipt.
+const summaryDays = 31
 
 var nairobi = func() *time.Location {
 	loc, err := time.LoadLocation(store.ReportTimeZone)

@@ -6,6 +6,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -19,6 +20,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/Abdirahman-Maalim/lastmile-platform/internal/engine"
 	"github.com/Abdirahman-Maalim/lastmile-platform/internal/httpx"
 	"github.com/Abdirahman-Maalim/lastmile-platform/internal/metrics"
 	"github.com/Abdirahman-Maalim/lastmile-platform/internal/netguard"
@@ -86,41 +88,45 @@ type clientHandler func(w http.ResponseWriter, r *http.Request, c caller)
 
 func (h *Handler) auth(next clientHandler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		rec := &statusWriter{ResponseWriter: w, status: http.StatusOK}
+		rec := &heldResponse{ResponseWriter: w, status: http.StatusOK}
 		defer func() { h.requests.Inc(r.Pattern, strconv.Itoa(rec.status/100)+"xx") }()
-		w = rec
-		ip := httpx.IPKey(h.IPs.ClientIP(r))
-		if h.AuthFail.Exhausted(ip) {
-			w.Header().Set("Retry-After", "60")
-			httpx.WriteError(w, http.StatusTooManyRequests, "too many failed attempts")
-			return
-		}
-		token, ok := httpx.BearerToken(r)
-		if !ok {
-			h.authFailed(w, ip)
-			return
-		}
-		var c caller
-		err := h.DB.System(r.Context(), func(tx *store.SystemTx) error {
-			var err error
-			c.clientID, c.keyID, err = tx.AuthenticateAPIKey(r.Context(), token)
-			return err
-		})
-		if errors.Is(err, store.ErrUnauthorized) {
-			h.authFailed(w, ip)
-			return
-		}
-		if err != nil {
-			httpx.Internal(w, r, h.Log, err)
-			return
-		}
-		if !h.Limiter.Allow(c.keyID) {
-			w.Header().Set("Retry-After", "10")
-			httpx.WriteError(w, http.StatusTooManyRequests, "rate limit exceeded")
-			return
-		}
-		next(w, r, c)
+		h.serve(rec, r, next)
+		rec.send()
 	})
+}
+
+func (h *Handler) serve(w http.ResponseWriter, r *http.Request, next clientHandler) {
+	ip := httpx.IPKey(h.IPs.ClientIP(r))
+	if h.AuthFail.Exhausted(ip) {
+		w.Header().Set("Retry-After", "60")
+		httpx.WriteError(w, http.StatusTooManyRequests, "too many failed attempts")
+		return
+	}
+	token, ok := httpx.BearerToken(r)
+	if !ok {
+		h.authFailed(w, ip)
+		return
+	}
+	var c caller
+	err := h.DB.System(r.Context(), func(tx *store.SystemTx) error {
+		var err error
+		c.clientID, c.keyID, err = tx.AuthenticateAPIKey(r.Context(), token)
+		return err
+	})
+	if errors.Is(err, store.ErrUnauthorized) {
+		h.authFailed(w, ip)
+		return
+	}
+	if err != nil {
+		httpx.Internal(w, r, h.Log, err)
+		return
+	}
+	if !h.Limiter.Allow(c.keyID) {
+		w.Header().Set("Retry-After", "10")
+		httpx.WriteError(w, http.StatusTooManyRequests, "rate limit exceeded")
+		return
+	}
+	next(w, r, c)
 }
 
 func (h *Handler) authFailed(w http.ResponseWriter, ip string) {
@@ -132,23 +138,38 @@ func (h *Handler) authFailed(w http.ResponseWriter, ip string) {
 	httpx.WriteError(w, http.StatusUnauthorized, "unauthorized")
 }
 
-type statusWriter struct {
+// heldResponse keeps a response back until the handler has finished. A
+// handler writes its success answer inside the database transaction; if the
+// commit then fails, inClient drops that answer and reports the error, so
+// nobody is told a change was saved when it was not.
+type heldResponse struct {
 	http.ResponseWriter
 	status int
+	body   bytes.Buffer
 }
 
-func (s *statusWriter) WriteHeader(code int) {
-	s.status = code
-	s.ResponseWriter.WriteHeader(code)
+func (s *heldResponse) WriteHeader(code int)        { s.status = code }
+func (s *heldResponse) Write(b []byte) (int, error) { return s.body.Write(b) }
+func (s *heldResponse) drop()                       { s.status = http.StatusOK; s.body.Reset() }
+func (s *heldResponse) send() {
+	s.ResponseWriter.WriteHeader(s.status)
+	if s.body.Len() > 0 {
+		_, _ = s.ResponseWriter.Write(s.body.Bytes())
+	}
 }
 
 // inClient runs fn in the caller's client-scoped transaction and maps store
 // errors to responses. fn writes the success response itself.
 func (h *Handler) inClient(w http.ResponseWriter, r *http.Request, c caller, fn func(ctx context.Context, tx *store.ClientTx) error) {
 	err := h.DB.ForClient(r.Context(), c.clientID, func(tx *store.ClientTx) error { return fn(r.Context(), tx) })
+	if err == nil {
+		return
+	}
+	if held, ok := w.(*heldResponse); ok {
+		held.drop()
+	}
 	var bad badRequest
 	switch {
-	case err == nil:
 	case errors.As(err, &bad):
 		httpx.WriteError(w, http.StatusBadRequest, string(bad))
 	case errors.Is(err, store.ErrNotFound):
@@ -404,7 +425,7 @@ func (h *Handler) toInput(req planRequest) (store.PlanInput, error) {
 		}
 	}
 	if in.IntervalSeconds == 0 {
-		in.IntervalSeconds = 300
+		in.IntervalSeconds = 600
 	}
 	if in.LateAfterSeconds == 0 {
 		in.LateAfterSeconds = 30
@@ -439,6 +460,9 @@ func (h *Handler) listPlans(w http.ResponseWriter, r *http.Request, c caller) {
 		if err != nil {
 			return err
 		}
+		for i := range ps {
+			ps[i] = withWarnings(ps[i])
+		}
 		httpx.WriteJSON(w, http.StatusOK, map[string]any{"plans": orEmpty(ps)})
 		return nil
 	})
@@ -462,9 +486,25 @@ func (h *Handler) createPlan(w http.ResponseWriter, r *http.Request, c caller) {
 		if err := tx.Audit(ctx, c.actor(), "plan.create", map[string]any{"plan_id": p.ID}); err != nil {
 			return err
 		}
-		httpx.WriteJSON(w, http.StatusCreated, p)
+		httpx.WriteJSON(w, http.StatusCreated, withWarnings(p))
 		return nil
 	})
+}
+
+// withWarnings notes plan settings that won't run the way they read. Each
+// test has its SIM to itself until its timeout and grace have passed, so a
+// shorter interval doesn't make tests more frequent.
+func withWarnings(p store.Plan) store.Plan {
+	gap := p.TimeoutSeconds + int(engine.DefaultExpiryGrace/time.Second)
+	if p.IntervalSeconds < gap {
+		p.Warnings = append(p.Warnings, fmt.Sprintf(
+			"interval_seconds (%d) is shorter than timeout_seconds plus %d seconds of grace, so each SIM is tested about every %d seconds, not every %d",
+			p.IntervalSeconds, int(engine.DefaultExpiryGrace/time.Second), gap, p.IntervalSeconds))
+	}
+	if p.SenderPattern == "" {
+		p.Warnings = append(p.Warnings, "sender_pattern is empty, so any SMS with a code in it, even an advert, can count as your message; set your sender ID")
+	}
+	return p
 }
 
 func (h *Handler) writeInputError(w http.ResponseWriter, r *http.Request, err error) {
@@ -482,7 +522,7 @@ func (h *Handler) getPlan(w http.ResponseWriter, r *http.Request, c caller) {
 		if err != nil {
 			return err
 		}
-		httpx.WriteJSON(w, http.StatusOK, p)
+		httpx.WriteJSON(w, http.StatusOK, withWarnings(p))
 		return nil
 	})
 }
@@ -505,7 +545,7 @@ func (h *Handler) updatePlan(w http.ResponseWriter, r *http.Request, c caller) {
 		if err := tx.Audit(ctx, c.actor(), "plan.update", map[string]any{"plan_id": p.ID}); err != nil {
 			return err
 		}
-		httpx.WriteJSON(w, http.StatusOK, p)
+		httpx.WriteJSON(w, http.StatusOK, withWarnings(p))
 		return nil
 	})
 }

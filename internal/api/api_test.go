@@ -104,6 +104,34 @@ func validPlan() map[string]any {
 	}
 }
 
+func TestPlanIntervalWarning(t *testing.T) {
+	e := setup(t)
+	e.accept(e.tokA)
+	// 120s interval with a 300s timeout: each SIM is busy for 300s + grace,
+	// so the plan really runs about every 420s. Say so.
+	p := validPlan()
+	p["interval_seconds"] = 120
+	code, plan := e.do("POST", "/v1/plans", e.tokA, p)
+	if code != http.StatusCreated {
+		t.Fatalf("create: %d %v", code, plan)
+	}
+	ws, _ := plan["warnings"].([]any)
+	if len(ws) != 1 || !strings.Contains(ws[0].(string), "about every 420 seconds") {
+		t.Fatalf("warnings = %v", plan["warnings"])
+	}
+	if _, got := e.do("GET", "/v1/plans/"+plan["id"].(string), e.tokA, nil); got["warnings"] == nil {
+		t.Fatal("GET lost the warning")
+	}
+	// Defaults (600s interval, 300s timeout) are fine.
+	p = validPlan()
+	delete(p, "interval_seconds")
+	delete(p, "timeout_seconds")
+	code, plan = e.do("POST", "/v1/plans", e.tokA, p)
+	if code != http.StatusCreated || plan["warnings"] != nil || plan["interval_seconds"] != float64(600) {
+		t.Fatalf("defaults: %d interval=%v warnings=%v", code, plan["interval_seconds"], plan["warnings"])
+	}
+}
+
 func TestAuthentication(t *testing.T) {
 	e := setup(t)
 	for _, tok := range []string{"", "garbage", strings.Replace(e.tokA, e.tokA[len(e.tokA)-4:], "aaaa", 1)} {

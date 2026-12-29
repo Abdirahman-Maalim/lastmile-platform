@@ -2,6 +2,44 @@
 
 What to do when something goes wrong. Commands run on the server, for example `docker exec -it lastmile lastmile admin ...`. Set `LASTMILE_ADMIN_ACTOR=<your name>` so the audit log shows who acted.
 
+## Deploying an update
+
+Merge the PR on GitHub first (main is the only thing that gets deployed). Then on the server:
+
+```
+cd ~/lastmile-platform/deploy
+./deploy.sh
+```
+
+It refuses to run with local changes to tracked files, fetches main, backs up the database, builds the image (tagged with the commit), runs migrations while the old version keeps running, restarts the app, and waits until Docker reports it healthy and `GET /healthz` answers. Each deploy is recorded in `~/lastmile-deploy.log`. It also saves the version in `deploy/.env` (`LASTMILE_VERSION`), so other Compose commands use the same image. `./deploy.sh --status` shows what is running and the last deploys.
+
+The very first deploy on a new server, before any database exists: `SKIP_BACKUP=1 ./deploy.sh`.
+
+Changes to `deploy/.env` or `deploy/secrets` take effect on the next `./deploy.sh` (it recreates the app container).
+
+## A deploy went wrong
+
+`./deploy.sh` stops at the first failed step, prints the app's last log lines and the command to go back, for example `./deploy.sh --to 3f2a9c1b7d4e`. Nothing is rolled back by itself.
+
+1. Read the log lines it printed. More with `docker compose -f compose.yaml logs --tail 200 lastmile migrate`.
+2. If clients are affected, roll back now with the command it printed: the previous image is kept, so this takes seconds and needs no build. Migrations only add things (expand, then contract in a later release), so the older version runs on the newer database.
+3. Fix the cause in a new PR, merge it, and run `./deploy.sh` again. It moves forward from the rolled-back commit to the new main.
+
+If a migration itself failed, the app was not restarted and the old version keeps running. Postgres runs each migration in a transaction, so a failed one leaves nothing half-applied. Don't edit an applied migration; add a new one.
+
+If even the old version won't start, restore the pre-deploy backup that `./deploy.sh` took (newest file in `deploy/backups`): first try it with `deploy/restore-drill.sh`, then restore it into the live database with `pg_restore --clean`.
+
+## The app won't start or keeps restarting
+
+- `docker compose -f compose.yaml ps` shows `restarting` or `unhealthy`: read `docker compose -f compose.yaml logs --tail 100 lastmile`.
+- `configuration:` errors list each missing or wrong setting: fix `deploy/.env` or the file in `deploy/secrets`, then `./deploy.sh`.
+- `migration ... has not been applied; run lastmile migrate`: the migrate step didn't finish; see its log (`logs migrate`).
+- `unhealthy` with no errors usually means the database is down: `docker compose -f compose.yaml ps postgres`, and `df -h` for a full disk.
+
+## The disk is filling up
+
+Check with `df -h` and `docker system df`. In order: old dumps (`deploy/backups`, kept 14 days; lower `KEEP_DAYS`), old images (`docker image ls lastmile`; remove all but the last few tags with `docker image rm lastmile:<tag>`, never the running one), then build cache (`docker builder prune`). Container logs are capped at 50 MB each. Raw message data is deleted after `LASTMILE_RAW_RETENTION_DAYS` (90 by default).
+
 ## A phone is lost or stolen
 
 1. Revoke it at once: `lastmile admin probe revoke --id <PROBE_ID>`. The token stops working, the phone's SIMs are retired, and no tests are scheduled on them. Find the ID with `lastmile admin probe list`.

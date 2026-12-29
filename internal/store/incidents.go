@@ -112,7 +112,10 @@ func (s *SystemTx) CloseStaleIncidents(ctx context.Context, now time.Time) (int,
 		WHERE i.scope = 'client' AND i.ended_at IS NULL AND p.id = i.plan_id
 		  AND (NOT p.enabled OR NOT (i.network = ANY (p.networks)) OR NOT EXISTS (
 		    SELECT 1 FROM test_runs r WHERE r.plan_id = p.id AND r.network = i.network
-		      AND r.scheduled_at > $1::timestamptz - make_interval(secs => greatest(p.interval_seconds * 6, 3600))))`, `
+		      -- a test holds its SIM for its timeout plus grace, so plans with a
+		      -- long timeout run less often than their interval says
+		      AND r.scheduled_at > $1::timestamptz
+		        - make_interval(secs => greatest(p.interval_seconds * 6, (p.timeout_seconds + 120) * 6, 3600))))`, `
 		UPDATE incidents i SET ended_at = $1
 		WHERE i.scope = 'network' AND i.ended_at IS NULL AND NOT EXISTS (
 		  SELECT 1 FROM test_runs r JOIN test_plans p ON p.id = r.plan_id

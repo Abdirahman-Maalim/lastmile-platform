@@ -74,7 +74,7 @@ For point-in-time recovery, archive WAL continuously (for example WAL-G or pgBac
 ## Health and alerts to wire up
 
 - Liveness: `GET /healthz` on either port.
-- Readiness: `GET /readyz` on the internal port (fails when the database is unreachable).
+- Readiness: `GET /readyz` on the internal port (fails when the database is unreachable). `lastmile healthcheck` calls it and exits 0 or 1, so the distroless image needs no curl: `deploy/compose.yaml` uses it as the container's health check, and `deploy/deploy.sh` waits for it after every update (see [runbooks](runbooks.md#deploying-an-update)).
 - Metrics: `GET /metrics` on the internal port. `lastmile_worker_runs_total{result="error"}` rising means a background job is failing.
 - Dead-man alerts, from outside the server, because a dead server sends no alerts of its own:
     - In Grafana Cloud, alert when metrics from the server stop arriving (`absent(lastmile_probe_heartbeats_total)` for 5 minutes), and per worker when `lastmile_worker_runs_total{result="ok"}` has not increased for 10 minutes.

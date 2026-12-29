@@ -44,6 +44,9 @@ type Inputs struct {
 	// TriggerUnreachable is true when the endpoint gave no answer at all.
 	// That can be our own network, so it is never blamed on the client.
 	TriggerUnreachable bool `json:"trigger_unreachable,omitempty"`
+	// TriggerBadConfig is true when the endpoint's address or settings are
+	// not allowed or not valid.
+	TriggerBadConfig bool `json:"trigger_bad_config,omitempty"`
 	// Self-tests on the same network during the run's window.
 	SelfTestsTotal  int `json:"self_tests_total"`
 	SelfTestsFailed int `json:"self_tests_failed"`
@@ -93,7 +96,10 @@ func (r Rules) Decide(in Inputs) Decision {
 		if in.TriggerUnreachable {
 			return d(Unknown, "client endpoint gave no answer; this can be our own network, so it is not counted against the client")
 		}
-		return d(Client, "client endpoint address or settings are not valid")
+		if in.TriggerBadConfig {
+			return d(Client, "client endpoint address or settings are not valid")
+		}
+		return d(Unknown, "the test could not be started; this can be our own fault, so it is not counted against the client")
 	case in.SelfTest:
 		return d(Network, "our own self-test was "+string(in.Outcome))
 	case in.SelfTestsTotal < r.MinSelfTests:

@@ -20,7 +20,7 @@
 set -euo pipefail
 umask 077
 
-readonly VERSION="0.1.0"
+readonly VERSION="0.1.1"
 readonly CONFIG_DIR="${LASTMILE_CONFIG_DIR:-$HOME/.config/lastmile}"
 readonly STATE_DIR="${LASTMILE_STATE_DIR:-$HOME/.local/state/lastmile}"
 readonly BUFFER_DIR="$STATE_DIR/buffer"
@@ -30,7 +30,12 @@ readonly KEY_FILE="$CONFIG_DIR/buffer.key"
 readonly HEADER_FILE="$STATE_DIR/auth.header"
 readonly LAST_ID_FILE="$STATE_DIR/last_sms_id"
 readonly SENT_LOG="$STATE_DIR/selftests_sent"
-readonly MAX_BATCH=100
+# 50 events of at most 2000 characters always fit the server's 1 MiB limit.
+readonly MAX_BATCH=50
+readonly MAX_BODY=2000
+# Events the server keeps refusing (for example after a wrong phone clock)
+# are deleted after this many days.
+readonly MAX_BUFFER_DAYS=7
 
 log() {
 	local size
@@ -198,7 +203,7 @@ save_last_id() {
 
 read_new_sms() {
 	local list last count=0
-	if ! list=$(termux-sms-list -l 50 -t inbox 2>/dev/null); then
+	if ! list=$(termux-sms-list -l 200 -t inbox 2>/dev/null); then
 		log "termux-sms-list failed (is the SMS permission granted?)"
 		return 1
 	fi
@@ -232,10 +237,10 @@ read_new_sms() {
 		# The event is built from the message inside jq, so the sender and
 		# body (which anyone can choose by sending an SMS) never pass through
 		# the shell.
-		if ! event=$(jq -c --arg id "$event_id" --arg at "$at" --arg slot "$slot" '
+		if ! event=$(jq -c --arg id "$event_id" --arg at "$at" --arg slot "$slot" --argjson max "$MAX_BODY" '
 			{event_id: $id, type: "sms_received",
 			 sender: ((.number // .sender // "") | tostring),
-			 body: ((.body // "") | tostring),
+			 body: ((.body // "") | tostring | .[0:$max]),
 			 received_at: $at}
 			+ (if $slot == "" then {} else {slot: ($slot | tonumber)} end)' <<<"$msg"); then
 			log "could not build event for sms $id; will retry"
@@ -260,9 +265,12 @@ read_new_sms() {
 
 flush_buffer() {
 	local files=() f batch resp
+	find "$BUFFER_DIR" -maxdepth 1 -type f -mtime "+$MAX_BUFFER_DAYS" -delete
+	# Newest first: events the server refuses for now stay in the buffer, and
+	# must never keep new messages from being sent.
 	while IFS= read -r f; do
 		files+=("$f")
-	done < <(find "$BUFFER_DIR" -maxdepth 1 -name '*.enc' -type f | sort | head -n "$MAX_BATCH")
+	done < <(find "$BUFFER_DIR" -maxdepth 1 -name '*.enc' -type f -printf '%T@ %p\n' | sort -rn | head -n "$MAX_BATCH" | cut -d' ' -f2-)
 	[ "${#files[@]}" -gt 0 ] || return 0
 
 	batch="$STATE_DIR/batch.json"
@@ -366,7 +374,7 @@ heartbeat() {
 	cell=$(termux-telephony-cellinfo 2>/dev/null || echo '[]')
 	pct=$(jq -r '.percentage // empty' <<<"$battery")
 	charging=$(jq -r 'if .status == "CHARGING" or .status == "FULL" then "true" elif .status then "false" else empty end' <<<"$battery")
-	signal=$(jq -r '[.[]? | select(.registered == true) | .dbm // empty] | first // empty' <<<"$cell")
+	signal=$(jq -r '[.[]? | select(.registered == true) | .dbm | select(type == "number" and . >= -200 and . <= 0)] | first // empty' <<<"$cell")
 	hb="$STATE_DIR/heartbeat.json"
 	jq -nc --arg t "$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)" --arg v "$VERSION" \
 		--arg pct "$pct" --arg charging "$charging" --arg signal "$signal" \

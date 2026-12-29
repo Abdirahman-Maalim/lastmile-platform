@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/Abdirahman-Maalim/lastmile-platform/internal/netguard"
@@ -115,5 +116,20 @@ func TestLargeNumericMessageID(t *testing.T) {
 	res, err := HTTP(context.Background(), netguard.NewClient(opts), opts, cfg, "", "+254700000001", "r")
 	if err != nil || res.GatewayMessageID != "12345678901234567890" {
 		t.Fatalf("got %q %v", res.GatewayMessageID, err)
+	}
+}
+
+// A message ID is stored as text: a cut must not split a character, and
+// characters Postgres refuses must go. Otherwise recording the result
+// fails and the client is sent the same test again.
+func TestMessageIDIsAlwaysStorable(t *testing.T) {
+	for in, want := range map[string]string{
+		strings.Repeat("a", 199) + "é": strings.Repeat("a", 199),
+		"gw\x00-1\n":                   "gw-1",
+		"gw-1":                         "gw-1",
+	} {
+		if got := cleanID(in); got != want {
+			t.Errorf("cleanID(%q) = %q, want %q", in, got, want)
+		}
 	}
 }

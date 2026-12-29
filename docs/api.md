@@ -37,7 +37,7 @@ POST /v1/plans
   "code_pattern": "",
   "expected_text": "Your YOURBRAND code is {code}. Do not share it.",
   "networks": ["safaricom", "airtel", "telkom"],
-  "interval_seconds": 300,
+  "interval_seconds": 600,
   "late_after_seconds": 30,
   "timeout_seconds": 300
 }
@@ -51,13 +51,13 @@ POST /v1/plans
 | `trigger.auth_header` | Header that carries `trigger_secret` (for example `Authorization` or `X-Api-Key`). |
 | `trigger.message_id_field` | Optional top-level JSON field in your response holding your own message ID; it is shown with each result. |
 | `trigger_secret` | Sent in `auth_header`. Stored encrypted and never shown again. Leave it out on update to keep it; send `""` to remove it. |
-| `sender_pattern` | The sender ID your message comes from, for example `YOURBRAND`. Empty accepts any sender. |
+| `sender_pattern` | The sender ID your message comes from, for example `YOURBRAND`. Empty accepts any sender, so any SMS with a code in it, even an advert, can count as yours; such plans come back with a warning. |
 | `expected_text` | Optional. The exact text your message should arrive with, with `{code}` where the code goes, for example `Your YOURBRAND code is {code}. Do not share it.` Each delivered test then reports whether the text arrived unchanged. With a `sender_pattern` set, a message that matches this text exactly but comes from another sender ID still counts as delivered, flagged as `sender_changed`. Up to 500 characters; letter case counts, extra spaces and line breaks do not. `{code}` stands for one word, or two split by a space (`482 913`). |
 | `code_pattern` | Optional regular expression for the code. Empty means any 4 to 8 digit code. Use a capture group if the code is part of a longer match. |
 | `networks` | Any of `safaricom`, `airtel`, `telkom`. Each run tests one message per network. |
-| `interval_seconds` | How often to test (60 to 86400). |
+| `interval_seconds` | How often to test (60 to 86400, default 600). Each SIM runs one of your tests at a time, and a test holds it until `timeout_seconds` plus 2 minutes have passed, so a shorter interval doesn't test more often. Plans set that way come back with a `warnings` list saying how often they really run. |
 | `late_after_seconds` | Delivered after this many seconds counts as late. Time is measured from the moment we call your endpoint, so it includes your endpoint's own response time: what your user waits after asking for a code. |
-| `timeout_seconds` | Not delivered within this many seconds counts as missing (30 to 3600). |
+| `timeout_seconds` | Not delivered within this many seconds counts as missing (30 to 3600, default 300). |
 
 **Each test message must be different.** The same text from the same sender within 10 minutes is treated as one message delivered twice. Real one-time codes are different every time; for fixed texts, include `{{run_id}}` or a counter.
 
