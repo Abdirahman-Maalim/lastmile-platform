@@ -1,6 +1,23 @@
 // lastmile landing page: the login story, the network picker and the sign-up forms.
 (function () {
   'use strict';
+
+  // ---- Menu button on phones and tablets ----
+  var menuBtn = document.getElementById('menuBtn');
+  var menu = document.getElementById('menu');
+  function openMenu(on) {
+    menu.classList.toggle('open', on);
+    menuBtn.setAttribute('aria-expanded', String(on));
+    menuBtn.textContent = on ? 'Close' : 'Menu';
+  }
+  menuBtn.addEventListener('click', function () { openMenu(!menu.classList.contains('open')); });
+  document.addEventListener('click', function (e) {
+    if (e.target !== menuBtn && (!menu.contains(e.target) || e.target.closest('a'))) openMenu(false);
+  });
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape' && menu.classList.contains('open')) { openMenu(false); menuBtn.focus(); }
+  });
+
   var $ = function (s, r) { return (r || document).querySelector(s); };
   var $$ = function (s, r) { return Array.prototype.slice.call((r || document).querySelectorAll(s)); };
 
