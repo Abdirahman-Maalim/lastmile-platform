@@ -12,7 +12,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"strings"
 	"sync"
 	"time"
 
@@ -179,28 +178,6 @@ func (n *Notifier) announceAlert(ctx context.Context, tx *store.SystemTx, a stor
 	return tx.MarkAlertNotified(ctx, a.ID, now)
 }
 
-func alertEmail(a store.AlertNotice) (string, string) {
-	what := fmt.Sprintf("%s on %s", a.PlanName, a.Network)
-	var b strings.Builder
-	var title string
-	switch a.Kind {
-	case store.AlertFalseDelivery:
-		title = "Delivery receipts that did not match"
-		fmt.Fprintf(&b, "Your SMS provider reported %d test message(s) for %s as delivered, but they never reached our phone.\n\n", a.Runs, what)
-		b.WriteString("A supplier on this route may be sending delivery receipts for messages it did not deliver. Your customers may not be receiving their codes.\n\n")
-	default:
-		title = "Messages arriving changed"
-		fmt.Fprintf(&b, "%d test message(s) for %s arrived changed on the way.\n", a.Runs, what)
-		fmt.Fprintf(&b, "Sender ID changed: %d. Text changed: %d.\n\n", a.SenderChanged, a.TextChanged)
-		b.WriteString("This often means a supplier switched your messages to another route. A changed sender ID can make your messages look like a scam to customers.\n\n")
-	}
-	fmt.Fprintf(&b, "First: %s\n", a.FirstAt.UTC().Format(time.RFC1123))
-	fmt.Fprintf(&b, "Last: %s\n", a.LastAt.UTC().Format(time.RFC1123))
-	fmt.Fprintf(&b, "Alert ID: %s\n", a.ID)
-	b.WriteString("\nThis message was sent automatically by lastmile.\n")
-	return truncateRunes(fmt.Sprintf("[lastmile] %s: %s", title, what), 200), truncateRunes(b.String(), 20000)
-}
-
 func (n *Notifier) announceOne(ctx context.Context, tx *store.SystemTx, in store.IncidentNotice, now time.Time) error {
 	info := IncidentInfo{ID: in.ID, PlanID: in.PlanID, PlanName: in.PlanName, Network: in.Network,
 		Cause: in.Cause, StartedAt: in.StartedAt, EndedAt: in.EndedAt}
@@ -227,34 +204,6 @@ func (n *Notifier) announceOne(ctx context.Context, tx *store.SystemTx, in store
 		}
 	}
 	return tx.MarkIncidentNotified(ctx, in.ID, in.Event, now)
-}
-
-func incidentEmail(in store.IncidentNotice, info IncidentInfo) (string, string) {
-	what := in.Network
-	switch in.Scope {
-	case "client":
-		what = fmt.Sprintf("%s on %s", in.PlanName, in.Network)
-	case "probe":
-		what = "a probe phone"
-	}
-	var b strings.Builder
-	if in.Event == "incident.opened" {
-		fmt.Fprintf(&b, "lastmile detected a problem with %s.\n\n", what)
-	} else {
-		fmt.Fprintf(&b, "The problem with %s has ended.\n\n", what)
-	}
-	fmt.Fprintf(&b, "Cause: %s\n", info.Cause)
-	fmt.Fprintf(&b, "Started: %s\n", info.StartedAt.UTC().Format(time.RFC1123))
-	if info.EndedAt != nil {
-		fmt.Fprintf(&b, "Ended: %s\n", info.EndedAt.UTC().Format(time.RFC1123))
-	}
-	fmt.Fprintf(&b, "Incident ID: %s\n", info.ID)
-	b.WriteString("\nThis message was sent automatically by lastmile.\n")
-	state := "Problem"
-	if in.Event == "incident.closed" {
-		state = "Resolved"
-	}
-	return truncateRunes(fmt.Sprintf("[lastmile] %s: %s", state, what), 200), truncateRunes(b.String(), 20000)
 }
 
 // truncateRunes shortens s to at most n characters, as the outbox stores it.
