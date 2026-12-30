@@ -85,7 +85,7 @@ Other plan calls: `GET /v1/plans`, `GET /v1/plans/{id}`, `PUT /v1/plans/{id}` (f
 | `probe` | Our phone had a problem; the result is not counted against you |
 | `unknown` | Not enough evidence to say; never alerts you |
 
-`classification_detail` shows the evidence behind each decision.
+`classification_detail` shows the evidence behind each decision. When a message is late or missing, our phones test the network right then, so `classification` can stay empty for a few minutes until those results are in.
 
 Delivered and late runs also show what the phone received:
 

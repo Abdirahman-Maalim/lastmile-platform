@@ -70,7 +70,7 @@ Check with `df -h` and `docker system df`. In order: old dumps (`deploy/backups`
 ## Many runs classified `unknown`
 
 - "client endpoint gave no answer": our server may not reach the internet. Check outbound connectivity from the server.
-- "only N self-tests on this network": self-tests are off, failing to send, or too infrequent. `lastmile admin selftest enable --interval 600`, and check the sending SIMs have an SMS bundle.
+- "only N self-tests on this network": self-tests are off, or our phones could not send the fresh ones. Check `lastmile admin selftest enable --interval 7200` was run, that at least two SIMs are on healthy phones, and that the sending SIMs have an SMS bundle.
 
 ## Webhooks failing
 

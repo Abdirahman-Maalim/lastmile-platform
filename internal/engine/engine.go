@@ -60,8 +60,12 @@ type Settings struct {
 	StartupGrace time.Duration
 	// Client endpoints called at once.
 	TriggerConcurrency int
-	// Window before a run in which self-tests count as evidence.
-	EvidenceWindow time.Duration
+	// How long before a run a self-test still counts as evidence, and how
+	// long a finished run waits for the fresh ones we asked for.
+	EvidenceWindow, EvidenceWait time.Duration
+	// While an incident is open, how often its network is tested again (and
+	// how old a self-test may then be).
+	KnownProblemEvery time.Duration
 	// Consecutive client-classified failures that open an incident, and
 	// consecutive successes that close it.
 	OpenAfter, CloseAfter int
@@ -89,7 +93,9 @@ func (s *Settings) defaults() {
 	if s.TriggerConcurrency <= 0 {
 		s.TriggerConcurrency = 8
 	}
-	set(&s.EvidenceWindow, 15*time.Minute)
+	set(&s.EvidenceWindow, 5*time.Minute)
+	set(&s.EvidenceWait, 12*time.Minute)
+	set(&s.KnownProblemEvery, 20*time.Minute)
 	if s.MaxTriggerTries <= 0 {
 		s.MaxTriggerTries = 3
 	}
@@ -388,8 +394,10 @@ func (e *Engine) Match(ctx context.Context) error {
 		if e.startingUp(now) {
 			return nil
 		}
-		_, err = tx.ExpireRuns(ctx, now, e.Settings.ExpiryGrace)
-		return err
+		if _, err = tx.ExpireRuns(ctx, now, e.Settings.ExpiryGrace); err != nil {
+			return err
+		}
+		return e.askForLateRuns(ctx, tx)
 	})
 }
 
@@ -524,7 +532,7 @@ func SelfTestBody(runID string) string {
 // Classify judges finished runs and opens or closes incidents.
 func (e *Engine) Classify(ctx context.Context) error {
 	return e.DB.System(ctx, func(tx *store.SystemTx) error {
-		runs, err := tx.LockUnclassifiedRuns(ctx, e.Settings.Batch)
+		runs, err := tx.LockUnclassifiedRuns(ctx, e.Now(), e.Settings.Batch)
 		if err != nil {
 			return err
 		}
@@ -539,6 +547,9 @@ func (e *Engine) Classify(ctx context.Context) error {
 		}
 		if n > 0 {
 			e.incidents.Add(float64(n), "any", "closed_stale")
+		}
+		if err := e.recheckNetworks(ctx, tx); err != nil {
+			return err
 		}
 		return e.raiseQualityAlerts(ctx, tx)
 	})
@@ -603,9 +614,9 @@ func (e *Engine) classifyOne(ctx context.Context, tx *store.SystemTx, r store.Fi
 		TriggerUnreachable: r.TriggerErrorKind == store.TriggerErrTransport,
 		TriggerBadConfig:   r.TriggerErrorKind == store.TriggerErrConfig,
 	}
-	if !in.SelfTest && in.Outcome != classify.Delivered && in.Outcome != classify.TriggerFailed {
-		total, failed, err := tx.SelfTestStats(ctx, r.Network, start.Add(-e.Settings.EvidenceWindow), windowEnd)
-		if err != nil {
+	if !in.SelfTest && healthy && in.Outcome != classify.Delivered && in.Outcome != classify.TriggerFailed {
+		total, failed, ready, err := e.evidence(ctx, tx, r, start, windowEnd)
+		if err != nil || !ready {
 			return err
 		}
 		in.SelfTestsTotal, in.SelfTestsFailed = total, failed
@@ -650,11 +661,12 @@ const DefaultExpiryGrace = 2 * time.Minute
 // about the time n+1 runs of the plan take. A run cannot start more often
 // than the plan's interval, nor (since a client test has its SIM to itself)
 // before the previous run's window and grace have passed, so the spacing
-// per run is the longer of the two, plus a minute of slack.
+// per run is the longer of the two, plus a minute of slack. A run can also
+// wait EvidenceWait before it is judged.
 func (e *Engine) recentSince(r store.FinishedRun, n int) time.Time {
 	perRun := max(time.Duration(r.IntervalSeconds)*time.Second,
 		time.Duration(r.TimeoutSeconds)*time.Second+e.Settings.ExpiryGrace) + time.Minute
-	return e.Now().Add(-time.Duration(n+1) * perRun)
+	return e.Now().Add(-time.Duration(n+1)*perRun - e.Settings.EvidenceWait)
 }
 
 func (e *Engine) updateClientIncident(ctx context.Context, tx *store.SystemTx, r store.FinishedRun, d classify.Decision) error {

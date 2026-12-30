@@ -134,7 +134,9 @@ All run inside `lastmile serve`. Each step uses short transactions with `SKIP LO
 
 ## Self-tests cost airtime
 
-Turn self-tests on with `lastmile admin selftest enable --networks safaricom,airtel,telkom --interval 600`. Each network gets one SMS per interval, so 3 networks every 10 minutes is about 430 SMS a day. Put the sending SIMs on a daily or monthly SMS bundle. Without self-tests, failures are classified `unknown` and no client is ever alerted.
+Turn self-tests on with `lastmile admin selftest enable --networks safaricom,airtel,telkom --interval 7200`. Each network then gets one regular SMS every 2 hours, which shows that the phones and networks work. Put the sending SIMs on a daily or monthly SMS bundle. Without self-tests, failures are classified `unknown` and no client is ever alerted.
+
+The proof for blaming anyone comes from fresh self-tests. When a client's message is 30 seconds past its late limit and still not here, 2 self-tests go to that network at once, and the run is judged only when their results are in (at most 12 minutes after it would otherwise be). A self-test counts for a run if it is no more than 5 minutes older. While an incident is open the network is tested again only every 20 minutes, so a long outage does not make the phones send without end.
 
 ## Other documents
 

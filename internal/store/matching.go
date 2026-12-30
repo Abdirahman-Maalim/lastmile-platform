@@ -145,21 +145,24 @@ type FinishedRun struct {
 	ScheduledAt      time.Time
 	TimeoutSeconds   int
 	IntervalSeconds  int
-	ProbeID          string
-	ProbeActive      bool
-	ProbeLastSeenAt  *time.Time
+	// SelfTestsAsked is true once fresh self-tests were asked for this run.
+	SelfTestsAsked  bool
+	ProbeID         string
+	ProbeActive     bool
+	ProbeLastSeenAt *time.Time
 	// The sending phone, for self-tests.
 	HasFromProbe        bool
 	FromProbeActive     bool
 	FromProbeLastSeenAt *time.Time
 }
 
-// LockUnclassifiedRuns locks finished runs that still need a classification.
-func (s *SystemTx) LockUnclassifiedRuns(ctx context.Context, limit int) ([]FinishedRun, error) {
+// LockUnclassifiedRuns locks finished runs that still need a classification
+// and are not waiting for self-tests.
+func (s *SystemTx) LockUnclassifiedRuns(ctx context.Context, now time.Time, limit int) ([]FinishedRun, error) {
 	rows, err := s.q.QueryContext(ctx, `
 		SELECT r.id, r.plan_id, r.client_id, p.kind, r.network, r.status, coalesce(r.trigger_status, 0),
 		       coalesce(r.trigger_error_kind, ''), r.sent_at, r.scheduled_at, p.timeout_seconds, p.interval_seconds,
-		       pr.id, pr.status = 'active', pr.last_heartbeat_at,
+		       r.self_tests_asked_at IS NOT NULL, pr.id, pr.status = 'active', pr.last_heartbeat_at,
 		       fpr.id IS NOT NULL, coalesce(fpr.status = 'active', false), fpr.last_heartbeat_at
 		FROM test_runs r
 		JOIN test_plans p ON p.id = r.plan_id
@@ -168,10 +171,11 @@ func (s *SystemTx) LockUnclassifiedRuns(ctx context.Context, limit int) ([]Finis
 		LEFT JOIN sims fs ON fs.id = r.from_sim_id
 		LEFT JOIN probes fpr ON fpr.id = fs.probe_id
 		WHERE r.classification IS NULL AND r.status IN ('delivered', 'late', 'missing', 'failed')
+		  AND (r.classify_after IS NULL OR r.classify_after <= $2)
 		-- Self-tests first: client results in the same batch use them as evidence.
 		ORDER BY (p.kind = 'self') DESC, r.created_at
 		LIMIT $1
-		FOR UPDATE OF r SKIP LOCKED`, limit)
+		FOR UPDATE OF r SKIP LOCKED`, limit, now)
 	if err != nil {
 		return nil, err
 	}
@@ -181,7 +185,7 @@ func (s *SystemTx) LockUnclassifiedRuns(ctx context.Context, limit int) ([]Finis
 		var f FinishedRun
 		if err := rows.Scan(&f.RunID, &f.PlanID, &f.ClientID, &f.Kind, &f.Network, &f.Status, &f.TriggerStatus,
 			&f.TriggerErrorKind, &f.SentAt, &f.ScheduledAt, &f.TimeoutSeconds, &f.IntervalSeconds,
-			&f.ProbeID, &f.ProbeActive, &f.ProbeLastSeenAt,
+			&f.SelfTestsAsked, &f.ProbeID, &f.ProbeActive, &f.ProbeLastSeenAt,
 			&f.HasFromProbe, &f.FromProbeActive, &f.FromProbeLastSeenAt); err != nil {
 			return nil, err
 		}
